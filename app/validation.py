@@ -18,9 +18,24 @@ class UrlError(ValueError):
 PORT_NOT_ALLOWED = "Укажите адрес сайта без номера порта (без «:8080» и т. п.)."
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")  # IPv6-запись IPv4-адреса для шлюза NAT64
+_IPV4_COMPATIBLE = ipaddress.ip_network("::/96")  # устаревшая запись «::1.2.3.4», сайтам не нужна
+
+
 def is_public_ip(address: str) -> bool:
-    """IP смотрит в интернет: не localhost, не домашняя/офисная сеть, не служебные адреса облака."""
-    ip = ipaddress.ip_address(address)
+    """IP смотрит в интернет: не localhost, не домашняя/офисная сеть, не служебные адреса облака.
+
+    Если внутри IPv6 спрятан IPv4 (::ffff:10.0.0.1, 64:ff9b::a00:1), проверяем этот IPv4: через
+    шлюз NAT64 такой адрес ведёт прямо во внутреннюю сеть. Та же копия правила — в
+    sandbox/sitecustomize.py, менять вместе.
+    """
+    ip = ipaddress.ip_address(address.split("%", 1)[0])  # у IPv6 бывает «%интерфейс»
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip in _IPV4_COMPATIBLE:
+            return False
+        embedded = ip.ipv4_mapped or (ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF) if ip in _NAT64 else None)
+        if embedded is not None:
+            ip = embedded
     return ip.is_global and not ip.is_multicast
 
 

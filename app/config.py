@@ -93,6 +93,7 @@ PHP_DISTRO_SUPPORT = {
 MAX_URL_LENGTH = 2000
 ALLOWED_PORTS = (80, 443)  # сайты на других портах не принимаем (решение владельца 2026-11-17)
 MAX_CONCURRENT_GENERATIONS = 2  # сколько llms-gen работают одновременно
+LLMS_GEN_MEMORY_BYTES = 300 * 1024 * 1024  # предел памяти одного llms-gen (Linux, sandbox/sitecustomize.py)
 MAX_ACTIVE_TASKS = 10  # сколько задач может ждать и выполняться; дальше — отказ
 CLEANUP_INTERVAL_SECONDS = 5 * 60
 MAX_REQUEST_BODY_BYTES = 4 * 1024  # тело POST-запроса (решение владельца 2026-11-17)

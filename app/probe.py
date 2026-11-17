@@ -7,6 +7,7 @@ import http.client
 import logging
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.request
 import urllib.robotparser
@@ -145,14 +146,16 @@ def fetch(
 ) -> Response:
     """GET-запрос. Любой HTTP-ответ (и 403, и 500) возвращается; без ответа — NoAnswer/Unusable.
 
-    Тело читается не больше max_bytes — остальное не скачиваем.
+    Тело читается не больше max_bytes — остальное не скачиваем. На всё тело — не дольше
+    timeout секунд в сумме: таймаут сокета считается на каждый кусок, и сайт, который отдаёт
+    ответ по байту, иначе держал бы запрос часами.
     """
     request = urllib.request.Request(url, headers={"User-Agent": user_agent})
     timeout = timeout or config.REQUEST_TIMEOUT_SECONDS
     try:
         with _opener.open(request, timeout=timeout) as resp:
             headers = _headers(resp.headers)
-            body = resp.read(max_bytes)
+            body = _read_body(resp, max_bytes, time.monotonic() + timeout)
             return Response(resp.status, headers.get("content-type", ""), body, headers, resp.url)
     except urllib.error.HTTPError as exc:
         with exc:
@@ -185,6 +188,21 @@ def certificate_dates(host: str, timeout: float | None = None) -> tuple[datetime
     except (OSError, Unusable, ssl.SSLError, ValueError, KeyError, TypeError):
         return None
     return starts, expires
+
+
+def _read_body(resp, max_bytes: int, deadline: float) -> bytes:
+    """Тело ответа кусками (read1 отдаёт то, что уже пришло) с общим сроком deadline."""
+    parts: list[bytes] = []
+    size = 0
+    while size < max_bytes:
+        if time.monotonic() > deadline:
+            raise NoAnswer("ответ идёт слишком медленно")
+        chunk = resp.read1(min(65536, max_bytes - size))
+        if not chunk:
+            break
+        parts.append(chunk)
+        size += len(chunk)
+    return b"".join(parts)
 
 
 def pick_scheme(url: str) -> str | None:

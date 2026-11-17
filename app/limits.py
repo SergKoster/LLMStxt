@@ -9,6 +9,7 @@
 IP хранится только здесь и только пока он нужен для окна лимита; в логи не пишется.
 """
 
+import ipaddress
 import math
 import threading
 import time
@@ -84,6 +85,22 @@ def reset() -> None:
     global _state
     with _lock:
         _state = _windows()
+
+
+def user_key(address: str) -> str:
+    """Ключ пользователя для лимита: IPv4 — сам адрес, IPv6 — его блок /64.
+
+    У пользователя IPv6 обычно целый блок /64, и адрес в нём можно менять хоть на каждый запрос.
+    """
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
 
 
 def site_key(host: str) -> str:

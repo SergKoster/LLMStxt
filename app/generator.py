@@ -67,10 +67,17 @@ def read_crawl_delay(url: str) -> float:
 def llms_gen_env() -> dict[str, str]:
     """Окружение процесса llms-gen.
 
-    PYTHONPATH с папкой sandbox включает защиту из sandbox/sitecustomize.py. NO_PROXY=* —
-    без прокси из настроек системы: иначе адрес сайта решал бы прокси, а не наша проверка.
+    PYTHONPATH с папкой sandbox включает защиту из sandbox/sitecustomize.py: только интернет
+    и предел памяти LLMS_GEN_MEMORY_LIMIT. NO_PROXY=* — без прокси из настроек системы: иначе
+    адрес сайта решал бы прокси, а не наша проверка.
     """
-    env = {**os.environ, "PYTHONUTF8": "1", "NO_PROXY": "*", "no_proxy": "*"}
+    env = {
+        **os.environ,
+        "PYTHONUTF8": "1",
+        "NO_PROXY": "*",
+        "no_proxy": "*",
+        "LLMS_GEN_MEMORY_LIMIT": str(config.LLMS_GEN_MEMORY_BYTES),
+    }
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(SANDBOX_DIR), os.environ.get("PYTHONPATH")]))
     return env
 

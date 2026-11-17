@@ -107,7 +107,7 @@ def _user(request: Request) -> str:
     """IP пользователя. За своим прокси uvicorn берёт его из заголовка, который ставит прокси
     (--forwarded-allow-ips, переменная FORWARDED_ALLOW_IPS); заголовку от самого пользователя
     не верит."""
-    return request.client.host if request.client else "unknown"
+    return limits.user_key(request.client.host) if request.client else "unknown"
 
 
 def _site(url: str) -> str:

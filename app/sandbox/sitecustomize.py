@@ -1,4 +1,5 @@
-"""Защита процесса llms-gen: соединения только с адресами из интернета и только на порты 80/443.
+"""Защита процесса llms-gen: соединения только с адресами из интернета и только на порты 80/443,
+плюс предел памяти.
 
 Этот файл не импортируется сервисом. generator.py кладёт его папку в PYTHONPATH процесса
 llms-gen, а Python при старте сам выполняет файл с именем sitecustomize. Мы подменяем
@@ -7,19 +8,42 @@ socket.getaddrinfo — через него проходит каждое сое�
 (домен при нашей проверке смотрел в интернет, а к моменту обхода — на 127.0.0.1).
 
 Запрещённый адрес выглядит для llms-gen как несуществующий сайт: страница просто пропускается.
-Файл не зависит от остального кода сервиса — в процессе llms-gen его нет.
+Файл не зависит от остального кода сервиса — в процессе llms-gen его нет, поэтому правило
+«адрес из интернета» здесь своя копия validation.is_public_ip; менять их нужно вместе.
 """
 
 import ipaddress
+import os
 import socket
 
 ALLOWED_PORTS = {80, 443, "http", "https", "80", "443"}
+
+# Предел памяти процесса (байты) — из переменной, которую ставит generator.llms_gen_env.
+# requests сам распаковывает сжатые ответы: 300 КБ от сайта превращаются в сотни мегабайт, и без
+# предела llms-gen съедает память всего контейнера. С пределом падает только эта генерация.
+_MEMORY_LIMIT = os.environ.get("LLMS_GEN_MEMORY_LIMIT")
+if _MEMORY_LIMIT:
+    try:
+        import resource  # есть только в Linux/macOS; на Windows (локальный запуск) предела нет
+
+        resource.setrlimit(resource.RLIMIT_AS, (int(_MEMORY_LIMIT), int(_MEMORY_LIMIT)))
+    except (ImportError, ValueError, OSError):
+        pass
+
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_IPV4_COMPATIBLE = ipaddress.ip_network("::/96")
 
 _original_getaddrinfo = socket.getaddrinfo
 
 
 def _is_public(address: str) -> bool:
     ip = ipaddress.ip_address(address.split("%", 1)[0])  # у IPv6 бывает «%интерфейс»
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip in _IPV4_COMPATIBLE:
+            return False
+        embedded = ip.ipv4_mapped or (ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF) if ip in _NAT64 else None)
+        if embedded is not None:
+            ip = embedded
     return ip.is_global and not ip.is_multicast
 
 
