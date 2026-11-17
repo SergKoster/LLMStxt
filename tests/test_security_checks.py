@@ -125,12 +125,13 @@ def test_git_head_must_look_real(body, real):
 
 
 def test_service_files_advice():
-    advice = site_checks.check_service_files("https://example.com/.env", "https://example.com/.git/")
+    env, git = site_checks.SERVICE_FILES[0], site_checks.SERVICE_FILES[1]
+    advice = site_checks.check_service_files([(env, "https://example.com/.env"), (git, "https://example.com/.git/")])
     assert advice.title == "Служебные файлы сайта открыты всем"
     assert advice.group == site_checks.IMPORTANT
     assert any("https://example.com/.env" in line for line in advice.details)
     assert any("https://example.com/.git/" in line for line in advice.details)
-    assert site_checks.check_service_files(None, None) is None
+    assert site_checks.check_service_files([]) is None
 
 
 # --- 5.2 превью ---

@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 import urllib.robotparser
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
 
 from app import config, site_checks
@@ -167,6 +168,23 @@ def fetch(
         raise NoAnswer(str(exc)) from None
     except OSError as exc:  # обрыв посреди ответа и прочие сетевые сбои
         raise Unusable(str(exc)) from None
+
+
+def certificate_dates(host: str, timeout: float | None = None) -> tuple[datetime, datetime] | None:
+    """(с какого числа, до какого числа) действует сертификат https сайта, UTC. Не удалось узнать — None.
+
+    Отдельное соединение по тем же правилам (только интернет, порт 443), без HTTP-запроса.
+    """
+    context = ssl.create_default_context()
+    try:
+        sock = safe_create_connection((host, 443), timeout or config.ANALYSIS_REQUEST_TIMEOUT_SECONDS)
+        with context.wrap_socket(sock, server_hostname=host) as tls:
+            cert = tls.getpeercert()
+        starts = datetime.fromtimestamp(ssl.cert_time_to_seconds(cert["notBefore"]), tz=timezone.utc)
+        expires = datetime.fromtimestamp(ssl.cert_time_to_seconds(cert["notAfter"]), tz=timezone.utc)
+    except (OSError, Unusable, ssl.SSLError, ValueError, KeyError, TypeError):
+        return None
+    return starts, expires
 
 
 def pick_scheme(url: str) -> str | None:

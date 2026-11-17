@@ -3,7 +3,7 @@ import socket
 import pytest
 from fastapi.testclient import TestClient
 
-from app import config, limits, tasks
+from app import config, limits, probe, tasks
 from app.main import app
 
 PUBLIC_IP = "93.184.216.34"
@@ -26,6 +26,8 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
     monkeypatch.setattr(tasks, "_tasks", {})
     limits.reset()
+    # Срок сертификата узнаётся отдельным соединением — в тестах сети нет
+    monkeypatch.setattr(probe, "certificate_dates", lambda host, timeout=None: None)
     monkeypatch.setattr(
         socket,
         "getaddrinfo",

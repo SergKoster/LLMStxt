@@ -7,6 +7,7 @@
 
 import hashlib
 import logging
+from datetime import date, datetime, timezone
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -129,16 +130,17 @@ def https_state(main_url: str) -> str:
     return "ok" if final.scheme == "https" else "none"  # https переадресует обратно на http
 
 
-SERVICE_FILE_BYTES = 4096  # из /.env и /.git/HEAD читаем только начало: понять, что файл настоящий
+SERVICE_FILE_BYTES = 16384  # из служебных файлов читаем только начало: понять, что файл настоящий
 IMAGE_HEAD_BYTES = 64 * 1024  # из картинки превью — только начало: тип и формат
 
 
 def _service_file(answer: probe.Response | Exception, looks_real) -> bool:
-    """Служебный файл открыт: ответ 200, не HTML и содержимое похоже на настоящий файл.
+    """Служебный файл открыт: ответ 200 и содержимое похоже на настоящий файл.
 
-    Содержимое дальше не читаем и никуда не передаём.
+    Признак у каждого файла свой (site_checks.SERVICE_FILES): главная страница, которую сайт
+    отдаёт на любой адрес, ни под один не подходит. Содержимое дальше не читаем и не передаём.
     """
-    if isinstance(answer, Exception) or answer.status != 200 or probe.is_html(answer):
+    if isinstance(answer, Exception) or answer.status != 200:
         return False
     return looks_real(answer.body)
 
@@ -230,8 +232,14 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
         missing = pool.submit(_fetch, missing_page)
         https = pool.submit(https_state, main_url)
         pages = [pool.submit(_fetch, link) for link in links]
-        env = pool.submit(_fetch, urljoin(root, "/.env"), SERVICE_FILE_BYTES)
-        git = pool.submit(_fetch, urljoin(root, "/.git/HEAD"), SERVICE_FILE_BYTES)
+        wordpress = site_checks.is_wordpress(main_answer.body)
+        service_files = [
+            (item, pool.submit(_fetch, urljoin(root, item.path), SERVICE_FILE_BYTES))
+            for item in site_checks.SERVICE_FILES
+            if wordpress or not item.wordpress_only
+        ]
+        host = urlparse(main_url).hostname or ""
+        cert = pool.submit(probe.certificate_dates, host) if main_url.startswith("https://") else None
         image = pool.submit(image_state, image_url) if image_url else None
 
     robots_answer = robots.result()
@@ -265,12 +273,23 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
         other_pages.append(site_checks.parse_page(link, answer.status, answer.body))
     all_pages = [main] + other_pages
     keys = secret_key_findings([page for page in all_pages if page.status == 200])
-    env_url = urljoin(root, "/.env") if _service_file(env.result(), site_checks.is_env_file) else None
-    git_url = urljoin(root, "/.git/") if _service_file(git.result(), site_checks.is_git_head) else None
+    open_files = [
+        (item, urljoin(root, item.shown))
+        for item, future in service_files
+        if _service_file(future.result(), item.looks_real)
+    ]
 
     advice = [
         site_checks.check_secret_keys(keys),
-        site_checks.check_service_files(env_url, git_url),
+        site_checks.check_service_files(open_files),
+        site_checks.check_php_errors(all_pages),
+        site_checks.check_php_version(
+            main_answer.headers, date.today(), config.PHP_SECURITY_EOL, config.PHP_DISTRO_SUPPORT
+        ),
+        site_checks.check_insecure_scripts(all_pages),
+        site_checks.check_certificate_expiry(
+            cert.result() if cert else None, datetime.now(timezone.utc), config.CERT_WARN_DAYS
+        ),
         site_checks.check_closed_in_robots(robots_txt),
         site_checks.check_noindex(main, main_answer.headers),
         site_checks.check_https(https.result()),

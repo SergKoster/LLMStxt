@@ -6,6 +6,7 @@
 
 import base64
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -62,10 +63,13 @@ class Page:
     scripts: list[str] = field(default_factory=list)  # src подключённых JS-файлов, как есть
     inline_scripts: list[str] = field(default_factory=list)  # текст встроенных <script>
     meta: dict[str, str] = field(default_factory=dict)  # og:* и twitter:* → content (первый)
+    visible_text: str = ""  # видимый текст без <pre>/<code> (примеры кода — не ошибки сайта)
 
 
 class _Parser(HTMLParser):
     _HIDDEN = {"script", "style", "noscript", "template", "head", "svg"}
+    _CODE = {"pre", "code", "samp", "kbd", "textarea"}
+    MAX_VISIBLE_CHARS = 300_000
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -74,6 +78,9 @@ class _Parser(HTMLParser):
         self._in_title = False
         self._title: list[str] = []
         self._script: list[str] | None = None  # текст встроенного скрипта, пока он не закрыт
+        self._code_depth = 0
+        self._visible: list[str] = []
+        self._visible_chars = 0
 
     def handle_starttag(self, tag, attrs):
         attrs = {name.lower(): (value or "") for name, value in attrs}
@@ -106,6 +113,8 @@ class _Parser(HTMLParser):
             self.page.links.append(attrs["href"].strip())
         if tag in self._HIDDEN:
             self._hidden_depth += 1
+        if tag in self._CODE:
+            self._code_depth += 1
 
     def handle_endtag(self, tag):
         if tag == "script" and self._script is not None:
@@ -116,6 +125,8 @@ class _Parser(HTMLParser):
             self.page.title = " ".join("".join(self._title).split())
         if tag in self._HIDDEN and self._hidden_depth:
             self._hidden_depth -= 1
+        if tag in self._CODE and self._code_depth:
+            self._code_depth -= 1
 
     def handle_data(self, data):
         if self._script is not None:
@@ -124,6 +135,9 @@ class _Parser(HTMLParser):
             self._title.append(data)
         elif not self._hidden_depth:
             self.page.text_chars += len("".join(data.split()))
+            if not self._code_depth and self._visible_chars < self.MAX_VISIBLE_CHARS:
+                self._visible.append(data)
+                self._visible_chars += len(data)
 
 
 def parse_page(url: str, status: int, body: bytes) -> Page:
@@ -137,6 +151,7 @@ def parse_page(url: str, status: int, body: bytes) -> Page:
         parser.page.title = " ".join("".join(parser._title).split())
     page = parser.page
     page.url, page.status = url, status
+    page.visible_text = " ".join(" ".join(parser._visible).split())
     return page
 
 
@@ -581,20 +596,233 @@ def is_git_head(body: bytes) -> bool:
     return bool(_GIT_HEAD.match(body[:200].strip()))
 
 
-def check_service_files(env_url: str | None, git_url: str | None) -> Advice | None:
-    """Служебные файлы сайта открыты всем: /.env, папка /.git. Аргумент — адрес, если открыт."""
-    details = []
-    if env_url:
-        details.append(f"По адресу {env_url} открыт файл .env — в нём обычно лежат пароли и ключи.")
-    if git_url:
-        details.append(f"По адресу {git_url} открыта папка .git — в ней весь исходный код сайта.")
-    if not details:
+def is_svn_db(body: bytes) -> bool:
+    """.svn/wc.db — база SQLite с описанием всех файлов сайта."""
+    return body.startswith(b"SQLite format 3\x00")
+
+
+_PHPINFO_TITLE = re.compile(rb"<title>\s*PHP [\d.]+[^<]*phpinfo\(\)\s*</title>", re.IGNORECASE)
+
+
+def is_phpinfo(body: bytes) -> bool:
+    """Страница phpinfo(): у неё всегда заголовок «PHP 8.x.y - phpinfo()»."""
+    return bool(_PHPINFO_TITLE.search(body))
+
+
+def is_server_status(body: bytes) -> bool:
+    """Страница состояния Apache (mod_status)."""
+    return b"Apache Server Status for" in body
+
+
+def is_zip(body: bytes) -> bool:
+    return body.startswith(b"PK\x03\x04")
+
+
+_SQL_DUMP = re.compile(
+    rb"^(?:-- MySQL dump|-- MariaDB dump|-- PostgreSQL database dump|-- phpMyAdmin SQL Dump|"
+    rb"CREATE TABLE|INSERT INTO|DROP TABLE|SET NAMES|/\*!40)",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def is_sql_dump(body: bytes) -> bool:
+    """Копия базы данных: строки, с которых начинаются дампы MySQL/PostgreSQL."""
+    head = body[:16384]
+    return not head.lstrip().startswith(b"<") and bool(_SQL_DUMP.search(head))
+
+
+_PHP_LOG_LINE = re.compile(
+    rb"^\[[^\]\n]{5,40}\] PHP (?:Warning|Notice|Fatal error|Parse error|Deprecated|Stack trace)", re.MULTILINE
+)
+
+
+def is_php_log(body: bytes) -> bool:
+    """Журнал ошибок PHP (wp-content/debug.log): строки «[дата] PHP Warning: …»."""
+    return bool(_PHP_LOG_LINE.search(body[:16384]))
+
+
+@dataclass(frozen=True)
+class ServiceFile:
+    """Файл, который не должен быть открыт всем. Проверяем по признаку «настоящий файл»."""
+
+    path: str  # что запрашиваем
+    shown: str  # какой адрес показываем пользователю
+    sentence: str  # «По адресу {адрес} …»
+    looks_real: object  # функция(body) -> bool
+    backup: bool = False  # копия сайта или базы: после неё стоит сменить пароли
+    wordpress_only: bool = False  # проверяем только на сайтах WordPress
+
+
+# Этап 5.1 (.env, .git) и проверка 3 этапа 7. Только «самые опасные» и только несколько
+# адресов: длинный перебор похож на атаку, и защита хостинга может забанить сервис.
+SERVICE_FILES = (
+    ServiceFile("/.env", "/.env", "открыт файл .env: в нём обычно лежат пароли и ключи.", is_env_file),
+    ServiceFile("/.git/HEAD", "/.git/", "открыта папка .git: в ней весь исходный код сайта.", is_git_head),
+    ServiceFile("/.svn/wc.db", "/.svn/", "открыта папка .svn: в ней весь исходный код сайта.", is_svn_db),
+    ServiceFile("/phpinfo.php", "/phpinfo.php", "открыта страница phpinfo: на ней подробные настройки сервера.", is_phpinfo),
+    ServiceFile("/info.php", "/info.php", "открыта страница phpinfo: на ней подробные настройки сервера.", is_phpinfo),
+    ServiceFile(
+        "/server-status", "/server-status",
+        "открыта страница server-status: по ней видно, какие страницы сейчас открывают посетители и с каких адресов.",
+        is_server_status,
+    ),
+    ServiceFile("/backup.zip", "/backup.zip", "открыт архив: в нём копия сайта, в том числе данные клиентов.", is_zip, backup=True),
+    ServiceFile("/backup.sql", "/backup.sql", "открыта копия базы данных: в ней данные сайта, в том числе данные клиентов.", is_sql_dump, backup=True),
+    ServiceFile("/dump.sql", "/dump.sql", "открыта копия базы данных: в ней данные сайта, в том числе данные клиентов.", is_sql_dump, backup=True),
+    ServiceFile(
+        "/wp-content/debug.log", "/wp-content/debug.log",
+        "открыт файл debug.log: это журнал ошибок WordPress, в нём бывают пароли и личные данные.",
+        is_php_log, wordpress_only=True,
+    ),
+)
+
+
+def is_wordpress(body: bytes) -> bool:
+    head = body[:262144].lower()
+    return b"/wp-content/" in head or b"/wp-includes/" in head
+
+
+def check_service_files(found: list[tuple[ServiceFile, str]]) -> Advice | None:
+    """Служебные файлы сайта открыты всем. found — (файл, полный адрес для показа)."""
+    if not found:
         return None
-    details.append(
+    details = [f"По адресу {url} {item.sentence}" for item, url in found]
+    action = (
         "Что сделать: удалите эти файлы с сервера или закройте к ним доступ в настройках хостинга. "
         "Пароли и ключи из .env замените на новые — их могли уже скачать."
     )
+    if any(item.backup for item, _ in found):
+        action += " Если открыта копия базы данных или архив сайта, смените пароли администраторов сайта."
+    details.append(action)
     return Advice("Служебные файлы сайта открыты всем", details)
+
+
+# --- Этап 7: проверки безопасности сайта (только то, что видно любому посетителю) ---
+
+# Сообщение PHP об ошибке, как его выводит display_errors: «Warning: … in /var/www/x.php on line 12»
+# или «Fatal error: Uncaught … in /var/www/x.php:12». Путь к .php-файлу обязателен — без него
+# слова «Warning:» на странице ничего не значат.
+_PHP_ERROR = re.compile(
+    r"\b(?:Warning|Fatal error|Parse error|Notice|Deprecated|Catchable fatal error)\s*:\s.{0,400}?"
+    r"\sin\s+(?:/|[A-Za-z]:\\)\S+\.php(?:\s+on\s+line\s+|:)\d+",
+    re.DOTALL,
+)
+
+
+def check_php_errors(pages: list[Page]) -> Advice | None:
+    """7.1. Посетители видят сообщения об ошибках PHP (текст вне <pre>/<code>)."""
+    page = next((page for page in pages if page.status == 200 and _PHP_ERROR.search(page.visible_text)), None)
+    if page is None:
+        return None
+    return Advice(
+        "На сайте видны технические ошибки",
+        [
+            f"На странице {page.url} посетители видят сообщение об ошибке PHP. Это выглядит как "
+            "поломка, а по тексту ошибки можно узнать, как устроен сервер.",
+            "Что сделать: отключите показ ошибок посетителям — в панели хостинга или в настройках PHP "
+            "(параметр display_errors = Off) — и исправьте саму ошибку. Если сайт делал разработчик, "
+            "сообщите ему, на какой странице ошибка.",
+        ],
+    )
+
+
+_PHP_VERSION = re.compile(r"\bPHP/(\d+)\.(\d+)(\.\d+)?([^\s,;]*)", re.IGNORECASE)
+
+
+def php_version(headers: dict[str, str]) -> tuple[str, str, str] | None:
+    """(«7.4», «7.4.33», хвост сборки вроде «-1ubuntu2») из X-Powered-By или Server."""
+    for name in ("x-powered-by", "server"):
+        match = _PHP_VERSION.search(headers.get(name, ""))
+        if match:
+            short = f"{match.group(1)}.{match.group(2)}"
+            return short, short + (match.group(3) or ""), match.group(4) or ""
+    return None
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
+
+
+def check_php_version(headers: dict[str, str], today, eol: dict, distro_support: dict) -> Advice | None:
+    """7.2. Версия PHP из заголовков ответа уже не получает исправлений уязвимостей.
+
+    eol — {«8.2»: дата конца исправлений} с php.net; distro_support — {(«ubuntu», «8.1»): дата}:
+    сборки дистрибутивов, которые сам дистрибутив ещё исправляет (тогда совета нет).
+    """
+    found = php_version(headers)
+    if found is None:
+        return None
+    short, full, build = found
+    known = sorted(eol, key=_version_key)
+    if short in eol:
+        if eol[short] >= today:
+            return None
+    elif _version_key(short) > _version_key(known[-1]):
+        return None  # новее всех известных — значит, свежая
+    elif _version_key(short) > _version_key(known[0]):
+        return None  # неизвестная промежуточная версия — не гадаем
+    for (marker, version), until in distro_support.items():
+        if marker in build.lower() and version == short and until >= today:
+            return None
+    recommended = next(
+        (version for version in known if (eol[version] - today).days > 365), known[-1]
+    )
+    return Advice(
+        "Сайт работает на устаревшей версии PHP",
+        [
+            f"Сайт работает на PHP {full}. Эта версия больше не получает исправлений уязвимостей: "
+            "если в ней найдут дыру, её уже никто не закроет.",
+            f"Что сделать: в панели хостинга переключите PHP на версию {recommended} или новее. Сначала "
+            "проверьте сайт на копии или спросите разработчика — старые сайты иногда ломаются на новой версии.",
+        ],
+    )
+
+
+def check_insecure_scripts(pages: list[Page]) -> Advice | None:
+    """7.4. Страница по https подключает скрипты по http — браузер их блокирует."""
+    for page in pages:
+        if page.status != 200 or not page.url.lower().startswith("https://"):
+            continue
+        script = next((src for src in page.scripts if src.lower().startswith("http://")), None)
+        if script:
+            return Advice(
+                "Часть сайта может не работать: скрипты подключены по http",
+                [
+                    f"Страница {page.url} открывается по https, но подключает скрипты по обычному http "
+                    f"(например, {script}). Браузер такие скрипты блокирует, поэтому формы, кнопки или "
+                    "счётчики могут не работать.",
+                    "Что сделать: в коде сайта замените в адресах скриптов http:// на https://. Если скрипт "
+                    "с чужого сайта по https не открывается, найдите ему замену.",
+                ],
+            )
+    return None
+
+
+def check_certificate_expiry(dates, now, warn_days: int) -> Advice | None:
+    """7.5. Сертификат https скоро закончится. dates — (начало, конец) срока, now — datetime.
+
+    «Скоро» — меньше warn_days дней, но не больше четверти срока жизни сертификата: короткие
+    сертификаты (Let's Encrypt выдаёт и на 6 дней) продлеваются за пару дней до конца, и для
+    них 14 дней — это нормально, а не поломка.
+    """
+    if dates is None:
+        return None
+    starts, expires = dates
+    seconds = (expires - now).total_seconds()
+    threshold = min(warn_days * 86400, (expires - starts).total_seconds() / 4)
+    if seconds <= 0 or seconds > threshold:
+        return None  # уже истёк — об этом совет «сертификат не проходит проверку»
+    days = math.ceil(seconds / 86400)
+    return Advice(
+        "Сертификат сайта скоро закончится",
+        [
+            f"Сертификат https у сайта закончится через {days} дн. ({expires:%d.%m.%Y}). После этого "
+            "браузеры будут показывать посетителям предупреждение «Подключение не защищено» вместо сайта.",
+            "Что сделать: продлите сертификат в панели хостинга. Если он должен продлеваться сам "
+            "(например, Let's Encrypt), выясните, почему продление не сработало: обычно оно проходит "
+            "за 30 дней до конца срока.",
+        ],
+    )
 
 
 # --- Этап 5.2: превью ссылки в мессенджерах ---
