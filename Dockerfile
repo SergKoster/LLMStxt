@@ -12,10 +12,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 
-RUN useradd --create-home appuser
+RUN useradd --create-home appuser && mkdir -p /tmp/llms_outputs && chown appuser /tmp/llms_outputs
 USER appuser
 
 EXPOSE 8000
 
-# Один процесс: задачи хранятся в памяти (см. docs/ARCHITECTURE.md)
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+# Один процесс: задачи и счётчики лимитов хранятся в памяти (см. docs/ARCHITECTURE.md).
+# --no-access-log: журнал запросов uvicorn пишет IP пользователей, а мы их не храним.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-access-log"]

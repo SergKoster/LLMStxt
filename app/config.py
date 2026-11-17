@@ -69,6 +69,16 @@ MAX_CONCURRENT_ANALYSES = 4  # сколько анализов идут одно
 
 # --- Защита сервера ---
 MAX_URL_LENGTH = 2000
+ALLOWED_PORTS = (80, 443)  # сайты на других портах не принимаем (решение владельца 2026-11-17)
 MAX_CONCURRENT_GENERATIONS = 2  # сколько llms-gen работают одновременно
 MAX_ACTIVE_TASKS = 10  # сколько задач может ждать и выполняться; дальше — отказ
 CLEANUP_INTERVAL_SECONDS = 5 * 60
+MAX_REQUEST_BODY_BYTES = 4 * 1024  # тело POST-запроса (решение владельца 2026-11-17)
+MAX_OUTPUT_BYTES = 500 * 1024 * 1024  # папка готовых файлов; больше — «Сервис занят» (там же)
+
+# --- Лимит попыток (решение владельца 2026-11-17) ---
+LIMIT_WINDOW_SECONDS = 60 * 60  # считаем попытки за последний час
+USER_ANALYSES_PER_HOUR = 20  # с одного IP
+USER_GENERATIONS_PER_HOUR = 10  # с одного IP; одновременно — одна генерация
+SITE_ANALYSES_PER_HOUR = 30  # один сайт от всех пользователей вместе
+SITE_GENERATIONS_PER_HOUR = 10

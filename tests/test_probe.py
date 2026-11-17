@@ -94,3 +94,45 @@ def test_redirect_into_internal_network_is_refused():
         handler.redirect_request(Req(), None, 302, "Found", {}, "http://localhost/admin")
     with pytest.raises(Unusable):
         handler.redirect_request(Req(), None, 302, "Found", {}, "file:///etc/passwd")
+
+
+def test_connection_to_internal_ip_is_refused_at_connect_time():
+    # conftest: localhost → 127.0.0.1. Так выглядит и перепривязка DNS: при проверке адреса
+    # домен смотрел в интернет, а в момент соединения — на сам сервер.
+    with pytest.raises(Unusable):
+        probe.safe_create_connection(("localhost", 443))
+    with pytest.raises(Unusable):
+        probe.fetch("http://intranet.test/")
+
+
+def test_connection_to_other_port_is_refused():
+    with pytest.raises(Unusable):
+        probe.safe_create_connection(("example.com", 22))
+
+
+def test_connection_uses_the_checked_ip(monkeypatch):
+    connected = []
+
+    class FakeSocket:
+        def __init__(self, *args):
+            pass
+
+        def settimeout(self, timeout):
+            pass
+
+        def connect(self, sockaddr):
+            connected.append(sockaddr)
+
+    monkeypatch.setattr(probe.socket, "socket", FakeSocket)
+    probe.safe_create_connection(("example.com", 443), timeout=5)
+    assert connected == [("93.184.216.34", 443)]
+
+
+def test_redirect_to_other_port_is_refused():
+    handler = probe._SafeRedirect()
+
+    class Req:
+        full_url = "https://example.com/"
+
+    with pytest.raises(Unusable):
+        handler.redirect_request(Req(), None, 302, "Found", {}, "https://example.com:6379/")

@@ -17,6 +17,9 @@ llms/
 │   ├── analysis.py      # анализ сайта перед генерацией: запросы, рекомендации файлов, советы
 │   ├── site_checks.py   # проверки по уже скачанным ответам (в сеть не ходит)
 │   ├── cleanup.py       # удаление файлов старше 1 часа
+│   ├── limits.py        # лимит попыток в час: по IP и по проверяемому сайту
+│   ├── sandbox/
+│   │   └── sitecustomize.py  # защита процесса llms-gen: только интернет, порты 80/443
 │   └── static/
 │       ├── index.html
 │       ├── app.js
@@ -48,8 +51,8 @@ llms/
 | Метод | Путь | Ответ |
 |---|---|---|
 | GET | `/` | страница |
-| POST | `/analyze` | `200 {status: "done", url, files, advice, instruction}` · `422 {status: "error", error}` · `429` занято |
-| POST | `/generate` | `200 {task_id, status: "processing"}` · `422 {detail}` при плохом URL |
+| POST | `/analyze` | `200 {status: "done", url, files, advice, instruction}` · `422 {status: "error", error}` · `429` занято или лимит |
+| POST | `/generate` | `200 {task_id, status: "processing"}` · `422 {status: "error", error}` при плохом URL · `429` занято или лимит |
 | GET | `/status/{task_id}` | файл · `{status: "processing"}` · `{status: "error", error}` · `404` для неизвестного id |
 
 ## Решения по модулям
@@ -99,8 +102,39 @@ llms/
 
 ## Docker
 
-- `Dockerfile`: `python:3.11-slim` → `pip install -r requirements.txt` → `uvicorn app.main:app`.
-- `docker-compose.yml`: один сервис, порт `8000:8000`, `restart: unless-stopped`.
+- `Dockerfile`: `python:3.11-slim` → `pip install -r requirements.txt` → `uvicorn app.main:app`
+  (`--no-access-log`: журнал запросов uvicorn пишет IP пользователей, мы их не храним).
+- `docker-compose.yml`: один сервис, порт `8000:8000`, `restart: unless-stopped`; память 512 МБ,
+  до 256 процессов, файловая система только для чтения (кроме `/tmp` и тома `outputs` с готовыми
+  файлами), без лишних прав (`cap_drop: ALL`, `no-new-privileges`). `FORWARDED_ALLOW_IPS` —
+  адрес своего прокси, которому верим в `X-Forwarded-For`.
+
+## Безопасность сервиса (этап 6, 2026-11-17)
+
+- **Запросы только в интернет.** Адрес пользователя проверяется в `validation.py` (публичный IP,
+  порт 80 или 443). Этого мало: домен может между проверкой и запросом «переехать» на
+  `127.0.0.1` (перепривязка DNS), а сайт — ответить редиректом во внутреннюю сеть. Поэтому IP
+  проверяется ещё и в момент соединения:
+  - наши запросы (`probe.fetch`; через него ходят анализ, диагностика и чтение `Crawl-delay`) —
+    свои классы соединения `probe._SafeHTTP(S)Connection` с `probe.safe_create_connection`:
+    соединяемся ровно с тем IP, который проверили; системный прокси не используем;
+  - `llms-gen` — `app/sandbox/sitecustomize.py`. `generator.llms_gen_env()` кладёт папку
+    `sandbox` в `PYTHONPATH` процесса `llms-gen`, Python при старте сам выполняет этот файл, и он
+    подменяет `socket.getaddrinfo`: внутренний адрес или чужой порт выглядит для `llms-gen` как
+    несуществующий сайт. Команда остаётся `llms-gen …`, как в задании.
+- **Лимит попыток** (`limits.py`): за последний час с одного IP — 20 анализов и 10 генераций,
+  один сайт от всех вместе — 30 анализов и 10 генераций; одновременно у пользователя одна
+  генерация (`tasks.create_task(owner=…)`). Попытка засчитывается после проверки адреса;
+  отказ «сервис занят» попытку возвращает. Счётчики в памяти (один процесс), чистятся в
+  `cleanup_loop`. IP пользователя — `request.client.host`; за прокси его подставляет uvicorn из
+  заголовка, только если запрос пришёл с адреса из `FORWARDED_ALLOW_IPS`. `/status` не
+  ограничен — его опрашивает страница.
+- **Заголовки ответа** (`main.security_headers`): `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, CSP «всё только со своего сервиса»
+  (кроме `/docs`, которому нужны скрипты с CDN), HSTS — если запрос пришёл по https.
+- **Пределы:** тело POST до 4 КБ (`main.BodyLimit`, без `Content-Length` — отказ); папка готовых
+  файлов до 500 МБ, дальше новые генерации получают «Сервис занят» (`tasks.create_task`).
+- **Зависимости** проверены `pip-audit` 2026-11-17: известных уязвимостей нет.
 
 ## Этапы
 

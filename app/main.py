@@ -7,12 +7,14 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import BackgroundTasks, FastAPI
+from urllib.parse import urlparse
+
+from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import analysis, config, tasks
+from app import analysis, config, limits, tasks
 from app.cleanup import cleanup_loop
 from app.validation import UrlError, scheme_given, validate_url
 
@@ -21,6 +23,25 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 STATIC_DIR = Path(__file__).parent / "static"
 SITEMAP_PARTIAL_HEADER = "X-Sitemap-Partial"
 _MEDIA_TYPES = {".zip": "application/zip", ".xml": "application/xml; charset=utf-8"}
+
+# Черновики текстов агента, утверждает владелец (docs/TASKS.md, 6.2.3, 6.3.2)
+ALREADY_RUNNING = "Дождитесь, пока закончится предыдущая генерация, и попробуйте снова."
+TOO_LARGE = "Запрос слишком большой."
+BUSY = "Сервис сейчас занят. Попробуйте через минуту."
+
+# Защитные заголовки для всех ответов
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",  # браузер не угадывает тип файла по содержимому
+    "X-Frame-Options": "DENY",  # нашу страницу нельзя встроить в чужой сайт
+    "Referrer-Policy": "no-referrer",  # адрес нашей страницы не уходит другим сайтам
+}
+# Страница берёт скрипты, стили и данные только с нашего сервиса. /docs (описание API от
+# FastAPI) грузит свои скрипты с CDN, поэтому на него это правило не ставим.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; "
+    "form-action 'self'; frame-ancestors 'none'"
+)
+_NO_CSP_PATHS = ("/docs", "/redoc")
 
 
 @asynccontextmanager
@@ -35,6 +56,40 @@ app = FastAPI(title="Генератор llms.txt", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.update(SECURITY_HEADERS)
+    if not request.url.path.startswith(_NO_CSP_PATHS):
+        response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+    if request.url.scheme == "https":  # за прокси с https: браузер больше не пойдёт к нам по http
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
+    return response
+
+
+class BodyLimit:
+    """Отказ POST-запросам с телом больше MAX_REQUEST_BODY_BYTES — ещё до чтения тела.
+
+    Размер берём из Content-Length: без него запрос не принимаем (браузер его всегда шлёт),
+    а больше заявленного uvicorn прочитать не даст.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["method"] == "POST":
+            length = dict(scope["headers"]).get(b"content-length", b"")
+            if not length.isdigit() or int(length) > config.MAX_REQUEST_BODY_BYTES:
+                status = 413 if length.isdigit() else 411
+                await _error(status, TOO_LARGE)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(BodyLimit)
+
+
 class AnalyzeRequest(BaseModel):
     url: str
 
@@ -46,6 +101,17 @@ class GenerateRequest(BaseModel):
 
 def _error(status_code: int, text: str) -> JSONResponse:
     return JSONResponse(status_code=status_code, content={"status": "error", "error": text})
+
+
+def _user(request: Request) -> str:
+    """IP пользователя. За своим прокси uvicorn берёт его из заголовка, который ставит прокси
+    (--forwarded-allow-ips, переменная FORWARDED_ALLOW_IPS); заголовку от самого пользователя
+    не верит."""
+    return request.client.host if request.client else "unknown"
+
+
+def _site(url: str) -> str:
+    return limits.site_key(urlparse(url).hostname or "")
 
 
 def _index_with_versions() -> str:
@@ -70,7 +136,7 @@ def index() -> HTMLResponse:
 
 
 @app.post("/analyze")
-def analyze_site(body: AnalyzeRequest):
+def analyze_site(body: AnalyzeRequest, request: Request):
     """Смотрит сайт до генерации: какие файлы рекомендовать и что на сайте поправить.
 
     Обычная (не async) функция: FastAPI выполнит её в отдельном потоке, запросы к сайту
@@ -78,17 +144,26 @@ def analyze_site(body: AnalyzeRequest):
     """
     try:
         url = validate_url(body.url)
-        return analysis.analyze(url, guess_scheme=not scheme_given(body.url))
     except UrlError as exc:
         return _error(422, str(exc))
+
+    user, site = _user(request), _site(url)
+    try:
+        limits.take(limits.ANALYZE, user, site)
+    except limits.Limited as exc:
+        return _error(429, str(exc))
+
+    try:
+        return analysis.analyze(url, guess_scheme=not scheme_given(body.url))
     except analysis.AnalysisError as exc:
         return _error(422, str(exc))
     except analysis.Busy:
+        limits.give_back(limits.ANALYZE, user, site)  # анализ не начался — попытку не считаем
         return _error(429, analysis.BUSY)
 
 
 @app.post("/generate")
-def start_generation(body: GenerateRequest, background: BackgroundTasks):
+def start_generation(body: GenerateRequest, background: BackgroundTasks, request: Request):
     try:
         url = validate_url(body.url)
     except UrlError as exc:
@@ -99,10 +174,20 @@ def start_generation(body: GenerateRequest, background: BackgroundTasks):
     if not files or set(body.files) - set(config.AVAILABLE_FILES):
         return _error(422, "Выберите, что сгенерировать.")
 
+    user, site = _user(request), _site(url)
     try:
-        task_id = tasks.create_task()
+        limits.take(limits.GENERATE, user, site)
+    except limits.Limited as exc:
+        return _error(429, str(exc))
+
+    try:
+        task_id = tasks.create_task(owner=user)
+    except tasks.AlreadyRunning:
+        limits.give_back(limits.GENERATE, user, site)
+        return _error(429, ALREADY_RUNNING)
     except tasks.TooManyTasks:
-        return _error(429, "Сервис сейчас занят. Попробуйте через минуту.")
+        limits.give_back(limits.GENERATE, user, site)
+        return _error(429, BUSY)
 
     background.add_task(tasks.run_task, task_id, url, files, not scheme_given(body.url))
     return {"task_id": task_id, "status": tasks.PROCESSING}

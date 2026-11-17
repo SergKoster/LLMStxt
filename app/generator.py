@@ -6,7 +6,6 @@ import re
 import shutil
 import subprocess
 import sys
-import urllib.request
 import urllib.robotparser
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
@@ -16,6 +15,7 @@ from app import config, probe
 
 log = logging.getLogger("llms.generator")
 
+SANDBOX_DIR = Path(__file__).parent / "sandbox"  # sitecustomize.py: защита процесса llms-gen
 ROBOTS_USER_AGENT = "llms-generator"  # под этим именем llms-gen читает robots.txt
 MAX_PAGES_WARNING = "Reached --max-pages limit"  # так llms-gen пишет, что обход упёрся в предел
 
@@ -48,16 +48,31 @@ def find_llms_gen() -> str:
 
 
 def read_crawl_delay(url: str) -> float:
-    """Пауза между запросами, которую сайт просит в robots.txt (Crawl-delay). Нет — 0."""
+    """Пауза между запросами, которую сайт просит в robots.txt (Crawl-delay). Нет — 0.
+
+    Запрос — через probe.fetch, с теми же проверками адреса, что и остальные.
+    """
     try:
-        with urllib.request.urlopen(urljoin(url, "/robots.txt"), timeout=10) as resp:
-            lines = resp.read(500_000).decode("utf-8", errors="ignore").splitlines()
+        resp = probe.fetch(urljoin(url, "/robots.txt"))
+        if resp.status != 200:
+            return 0.0
         parser = urllib.robotparser.RobotFileParser()
-        parser.parse(lines)
+        parser.parse(resp.body.decode("utf-8", errors="ignore").splitlines())
         delay = parser.crawl_delay(ROBOTS_USER_AGENT)
         return float(delay) if delay else 0.0
-    except Exception:  # robots.txt нет или он сломан — считаем, что паузы нет
+    except Exception:  # robots.txt нет, он сломан или сайт не ответил — считаем, что паузы нет
         return 0.0
+
+
+def llms_gen_env() -> dict[str, str]:
+    """Окружение процесса llms-gen.
+
+    PYTHONPATH с папкой sandbox включает защиту из sandbox/sitecustomize.py. NO_PROXY=* —
+    без прокси из настроек системы: иначе адрес сайта решал бы прокси, а не наша проверка.
+    """
+    env = {**os.environ, "PYTHONUTF8": "1", "NO_PROXY": "*", "no_proxy": "*"}
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(SANDBOX_DIR), os.environ.get("PYTHONPATH")]))
+    return env
 
 
 def pick_max_pages(crawl_delay: float) -> int:
@@ -183,7 +198,7 @@ def generate(
             encoding="utf-8",
             errors="replace",
             timeout=config.GENERATION_TIMEOUT_SECONDS,
-            env={**os.environ, "PYTHONUTF8": "1"},
+            env=llms_gen_env(),
         )
     except subprocess.TimeoutExpired:
         raise GenerationError(

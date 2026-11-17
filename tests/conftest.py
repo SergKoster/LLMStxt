@@ -3,7 +3,7 @@ import socket
 import pytest
 from fastapi.testclient import TestClient
 
-from app import config, tasks
+from app import config, limits, tasks
 from app.main import app
 
 PUBLIC_IP = "93.184.216.34"
@@ -25,6 +25,7 @@ def isolated(tmp_path, monkeypatch):
     """Каждый тест — своя папка с файлами, пустой список задач и поддельный DNS."""
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
     monkeypatch.setattr(tasks, "_tasks", {})
+    limits.reset()
     monkeypatch.setattr(
         socket,
         "getaddrinfo",

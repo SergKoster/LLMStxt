@@ -56,8 +56,10 @@ function checkUrl(value) {
   const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(value);
   if (hasScheme && !/^https?:\/\//i.test(value)) return "Адрес должен начинаться с http:// или https://";
   try {
-    const host = new URL(hasScheme ? value : `https://${value}`).hostname;
-    if (!host.includes(".")) return "Адрес записан с ошибкой.";
+    const parsed = new URL(hasScheme ? value : `https://${value}`);
+    if (!parsed.hostname.includes(".")) return "Адрес записан с ошибкой.";
+    // Только обычные порты сайтов — как на сервере (validation.check_port)
+    if (parsed.port && !["80", "443"].includes(parsed.port)) return "Укажите адрес сайта без номера порта (без «:8080» и т. п.).";
   } catch {
     return "Адрес записан с ошибкой.";
   }

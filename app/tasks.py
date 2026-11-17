@@ -25,6 +25,7 @@ class Task:
     status: str = PROCESSING
     error: str = ""
     sitemap_partial: int | None = None  # карта сайта неполная: сколько в ней страниц
+    owner: str = ""  # IP пользователя: одновременно у него может идти одна генерация
     created_at: float = field(default_factory=time.time)
 
 
@@ -34,7 +35,11 @@ _slots = threading.Semaphore(config.MAX_CONCURRENT_GENERATIONS)
 
 
 class TooManyTasks(Exception):
-    pass
+    """Очередь полна или кончается место на диске."""
+
+
+class AlreadyRunning(Exception):
+    """У этого пользователя уже идёт генерация."""
 
 
 # Готовый результат задачи — всегда один файл в OUTPUT_DIR. Его имя говорит, что внутри.
@@ -84,13 +89,30 @@ def _pack(task_id: str, produced: dict[str, Path], files: list[str], sitemap_par
     os.replace(part, archive)
 
 
-def create_task() -> str:
+def output_size(directory: Path) -> int:
+    """Сколько байт занимают готовые файлы и рабочие папки."""
+    total = 0
+    for path in directory.rglob("*") if directory.exists() else ():
+        try:
+            if path.is_file():
+                total += path.stat().st_size
+        except OSError:
+            pass  # файл удалили, пока считали
+    return total
+
+
+def create_task(owner: str = "") -> str:
+    if output_size(config.OUTPUT_DIR) >= config.MAX_OUTPUT_BYTES:
+        log.warning("Папка с файлами заполнена до предела, новые генерации не принимаем")
+        raise TooManyTasks
     with _lock:
-        active = sum(1 for task in _tasks.values() if task.status == PROCESSING)
-        if active >= config.MAX_ACTIVE_TASKS:
+        active = [task for task in _tasks.values() if task.status == PROCESSING]
+        if owner and any(task.owner == owner for task in active):
+            raise AlreadyRunning
+        if len(active) >= config.MAX_ACTIVE_TASKS:
             raise TooManyTasks
         task_id = str(uuid.uuid4())
-        _tasks[task_id] = Task()
+        _tasks[task_id] = Task(owner=owner)
         return task_id
 
 

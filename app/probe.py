@@ -3,6 +3,7 @@
 Пользователю показываются только тексты из этого файла, а не ответ сайта и не вывод llms-gen.
 """
 
+import http.client
 import logging
 import socket
 import ssl
@@ -13,7 +14,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlparse
 
 from app import config, site_checks
-from app.validation import UrlError, check_public_host
+from app.validation import UrlError, check_port, check_public_host, is_public_ip
 
 log = logging.getLogger("llms.probe")
 
@@ -68,13 +69,70 @@ class _SafeRedirect(urllib.request.HTTPRedirectHandler):
         if target.scheme not in ("http", "https") or not target.hostname:
             raise Unusable(f"редирект на {target.scheme}")
         try:
+            check_port(target.port)
             check_public_host(target.hostname, target.port)
         except UrlError:
-            raise Unusable("редирект во внутреннюю сеть или на несуществующий хост") from None
+            raise Unusable("редирект во внутреннюю сеть, на другой порт или несуществующий хост") from None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-_opener = urllib.request.build_opener(_SafeRedirect)
+def safe_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, *args, **kwargs):
+    """Как socket.create_connection, но соединяется только с адресами из интернета.
+
+    Адрес проверяется здесь, в момент соединения, а не только заранее: иначе домен может между
+    проверкой и запросом «переехать» на 127.0.0.1 (перепривязка DNS), и запрос уйдёт во
+    внутреннюю сеть сервера. Соединяемся с тем самым IP, который проверили, — второго запроса
+    к DNS нет.
+    """
+    host, port = address[0], address[1]
+    if port not in config.ALLOWED_PORTS:
+        raise Unusable(f"порт {port} не разрешён")
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)  # gaierror — как обычно
+    if not infos or not all(is_public_ip(info[4][0]) for info in infos):
+        raise Unusable("адрес во внутренней сети")
+    error: OSError | None = None
+    for family, sock_type, proto, _, sockaddr in infos:
+        sock = socket.socket(family, sock_type, proto)
+        try:
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            error = exc
+            sock.close()
+    raise error or OSError("не удалось соединиться")
+
+
+class _SafeHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = safe_create_connection
+
+
+class _SafeHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = safe_create_connection
+
+
+class _SafeHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_SafeHTTPConnection, req)
+
+
+class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_SafeHTTPSConnection, req, context=self._context)
+
+
+# ProxyHandler({}) — без прокси из настроек системы: через прокси адрес сайта решал бы уже он,
+# и наша проверка IP не сработала бы.
+_opener = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _SafeHTTPHandler, _SafeHTTPSHandler, _SafeRedirect
+)
 
 
 def _headers(message) -> dict[str, str]:

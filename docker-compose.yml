@@ -4,3 +4,22 @@ services:
     ports:
       - "8000:8000"
     restart: unless-stopped
+    environment:
+      # Адрес своего прокси (nginx и т. п.), которому можно верить в заголовке X-Forwarded-For.
+      # Без прокси оставить как есть: заголовку от самого пользователя сервис не верит.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+    # Защита сервера (docs/TASKS.md, 6.3.4)
+    mem_limit: 512m
+    pids_limit: 256
+    read_only: true  # менять можно только папку с файлами и /tmp
+    tmpfs:
+      - /tmp:size=64m
+    volumes:
+      - outputs:/tmp/llms_outputs  # готовые файлы — на диске, не в памяти
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  outputs:

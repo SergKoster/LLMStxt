@@ -14,9 +14,21 @@ class UrlError(ValueError):
     """URL не подходит. Текст ошибки показывается пользователю."""
 
 
-def _is_public_ip(address: str) -> bool:
+# Черновик текста агента, утверждает владелец (docs/TASKS.md, 6.1.4)
+PORT_NOT_ALLOWED = "Укажите адрес сайта без номера порта (без «:8080» и т. п.)."
+
+
+def is_public_ip(address: str) -> bool:
+    """IP смотрит в интернет: не localhost, не домашняя/офисная сеть, не служебные адреса облака."""
     ip = ipaddress.ip_address(address)
     return ip.is_global and not ip.is_multicast
+
+
+def check_port(port: int | None) -> None:
+    """Только обычные порты сайтов (решение владельца): иначе через сервис можно
+    «прозванивать» порты чужих серверов."""
+    if port is not None and port not in config.ALLOWED_PORTS:
+        raise UrlError(PORT_NOT_ALLOWED)
 
 
 def check_public_host(host: str, port: int | None) -> None:
@@ -25,7 +37,7 @@ def check_public_host(host: str, port: int | None) -> None:
         infos = socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)
     except (socket.gaierror, UnicodeError):
         raise UrlError("Сайт не найден. Проверьте, нет ли опечатки в адресе.") from None
-    if not infos or not all(_is_public_ip(info[4][0]) for info in infos):
+    if not infos or not all(is_public_ip(info[4][0]) for info in infos):
         raise UrlError("Этот адрес недоступен для генерации.")
 
 
@@ -59,6 +71,7 @@ def validate_url(raw: str) -> str:
     if not host or any(ch.isspace() for ch in url):
         raise UrlError("Адрес записан с ошибкой.")
 
+    check_port(port)
     # Не даём ходить через сервис во внутреннюю сеть сервера.
     check_public_host(host, port)
     return url

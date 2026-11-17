@@ -6,7 +6,7 @@ import shutil
 import time
 from pathlib import Path
 
-from app import config, tasks
+from app import config, limits, tasks
 
 log = logging.getLogger("llms.cleanup")
 
@@ -35,6 +35,7 @@ async def cleanup_loop() -> None:
     while True:
         removed = await asyncio.to_thread(remove_old_files, config.OUTPUT_DIR, config.FILE_TTL_SECONDS)
         tasks.forget_old_tasks(config.FILE_TTL_SECONDS)
+        limits.forget_old()
         if removed:
             log.info("Удалено старых файлов: %d", removed)
         await asyncio.sleep(config.CLEANUP_INTERVAL_SECONDS)
