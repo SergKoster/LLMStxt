@@ -211,3 +211,40 @@ https://ppc.world/articles/sbor-dannyh-klientov-cherez-veb-formy-kak-izbezhat-sh
 https://habr.com/ru/articles/994568 · https://skillbox.ru/media/marketing/s-1-iyulya-v-rossii-nelzya-ispolzovat-google-analytics/ ·
 https://sberbusiness.live/publications/sbor-dannih-cherez-inostrannie-servisi-i-otkaz-ot-uproschenki-zakoni-dlya-biznesa-v-iyule ·
 https://tilda.cc/ru/answers/a/seo/ · https://vc.ru/services/2856938-pochemu-vash-sait-na-tilde-nevidim-dlya-yandeksa
+
+## 6. Безопасность сервиса и проверки безопасности сайта (2026-11-17)
+
+Запрос владельца: защита самого сервиса и лимит попыток; какие проверки безопасности сайта можно
+аккуратно добавить (например, PHP). Задачи — `docs/TASKS.md`, этапы 6 и 7.
+
+**Защита сервиса — что выяснилось:**
+- `llms-gen` 0.3.2 ходит через `requests.Session`, который сам идёт по редиректам; адрес после
+  редиректа сверяется только когда ответ уже получен (`crawler.py`, `_fetch`). Значит, запрос во
+  внутреннюю сеть успевает уйти. Проверка адреса до запуска не спасает от перепривязки DNS —
+  надёжно только проверять IP в момент соединения.
+- Лимит по IP без Redis: для одного процесса (у нас `--workers 1`) хватает счётчика в памяти;
+  при нескольких процессах счётчики не общие. Заголовок `X-Forwarded-For` может подделать сам
+  пользователь — доверять ему можно только от своего прокси (у uvicorn для этого
+  `--proxy-headers --forwarded-allow-ips`). Иначе за прокси все пользователи будут одним IP.
+
+**Проверки сайта — что выяснилось:**
+- PHP (php.net): 8.1 и старше — без исправлений уязвимостей; 8.2 — исправления до 31.12.2026;
+  8.3 — до 31.12.2027; 8.4 — до 31.12.2028; 8.5 — до 31.12.2029. Версию часто видно в заголовке
+  `X-Powered-By`.
+- Открытые служебные файлы — частая находка: скан 2,6 млн доменов нашёл 45 тыс. открытых страниц
+  `phpinfo`. В открытом сканере snallygaster (Hanno Böck) среди проверок «по умолчанию» —
+  `.git`, `.svn`, `.env`, `server-status`, дампы баз и архивы бэкапов, `debug.log` WordPress,
+  забытые установщики; `adminer` и `phpinfo` он относит к менее надёжным или информационным.
+  Он же предупреждает: часть проверок даёт много ложных срабатываний — признак «настоящий файл»
+  обязателен.
+- Ошибки PHP на странице (`display_errors` включён) выдают пути к файлам на сервере — видно
+  прямо в HTML, без доп. запросов.
+- Проверки с подстановкой в адрес (SQL-инъекции, XSS), вход в админки, перебор — это уже попытка
+  взлома; для сервиса, который не знает, чей сайт, не подходят.
+
+Источники: https://www.php.net/supported-versions.php · https://www.php.net/releases/branches.php ·
+https://github.com/hannob/snallygaster/blob/master/TESTS.md ·
+https://www.hackernoon.com/26-million-domains-and-45000-exposed-phpinfo-later-the-story-of-unprotected-phpinfo ·
+https://patchstack.com/articles/wordpress-sensitive-information-leakage ·
+https://pypi.org/project/fastapi-throttle/ ·
+https://middlebrick.pages.dev/security/rate-limiting-bypass/fastapi
