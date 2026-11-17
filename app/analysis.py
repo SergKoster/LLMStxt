@@ -2,6 +2,7 @@
 
 Все запросы — через probe.fetch: только публичные адреса, редиректы проверяются, ответ
 ограничен по размеру. Разбор ответов — в site_checks, он в сеть не ходит.
+Найденные секретные ключи и содержимое служебных файлов не логируем и не отдаём наружу.
 """
 
 import hashlib
@@ -53,10 +54,11 @@ class FileOffer:
     about: str
 
 
-def _fetch(url: str) -> probe.Response | Exception:
+def _fetch(url: str, max_bytes: int | None = None) -> probe.Response | Exception:
     """Запрос, который не бросает исключений: ошибка возвращается вместо ответа."""
     try:
-        return probe.fetch(url, timeout=config.ANALYSIS_REQUEST_TIMEOUT_SECONDS)
+        max_bytes = max_bytes or probe.MAX_BODY_BYTES
+        return probe.fetch(url, timeout=config.ANALYSIS_REQUEST_TIMEOUT_SECONDS, max_bytes=max_bytes)
     except (probe.NoAnswer, probe.Unusable) as exc:
         return exc
 
@@ -127,6 +129,58 @@ def https_state(main_url: str) -> str:
     return "ok" if final.scheme == "https" else "none"  # https переадресует обратно на http
 
 
+SERVICE_FILE_BYTES = 4096  # из /.env и /.git/HEAD читаем только начало: понять, что файл настоящий
+IMAGE_HEAD_BYTES = 64 * 1024  # из картинки превью — только начало: тип и формат
+
+
+def _service_file(answer: probe.Response | Exception, looks_real) -> bool:
+    """Служебный файл открыт: ответ 200, не HTML и содержимое похоже на настоящий файл.
+
+    Содержимое дальше не читаем и никуда не передаём.
+    """
+    if isinstance(answer, Exception) or answer.status != 200 or probe.is_html(answer):
+        return False
+    return looks_real(answer.body)
+
+
+def image_state(url: str) -> str:
+    """Что лежит по адресу картинки превью (site_checks.IMAGE_*)."""
+    answer = _fetch(url, max_bytes=IMAGE_HEAD_BYTES)
+    if isinstance(answer, (probe.NoAnswer, probe.BadCertificate)):
+        return site_checks.IMAGE_BROKEN
+    if isinstance(answer, Exception):
+        return site_checks.IMAGE_UNKNOWN  # например, адрес во внутренней сети — наше ограничение
+    if answer.status != 200:
+        return site_checks.IMAGE_BROKEN
+    return site_checks.image_kind(answer.content_type, answer.body)
+
+
+def _script_keys(url: str) -> list[site_checks.KeyKind]:
+    answer = _fetch(url, max_bytes=config.ANALYSIS_SCRIPT_MAX_BYTES)
+    if isinstance(answer, Exception) or answer.status != 200 or probe.is_html(answer):
+        return []
+    return site_checks.find_secret_keys(answer.body.decode("utf-8", errors="ignore"))
+
+
+def secret_key_findings(pages: list[site_checks.Page]) -> list[tuple[site_checks.KeyKind, str]]:
+    """(вид ключа, где найден) по встроенным скриптам страниц и JS-файлам этого же сайта."""
+    findings: list[tuple[site_checks.KeyKind, str]] = []
+
+    def add(kinds, where):
+        for kind in kinds:
+            if (kind, where) not in findings:
+                findings.append((kind, where))
+
+    for page in pages:
+        for text in page.inline_scripts:
+            add(site_checks.find_secret_keys(text), page.url)
+    scripts = site_checks.same_site_scripts(pages, config.ANALYSIS_MAX_SCRIPTS)
+    with ThreadPoolExecutor(max_workers=config.ANALYSIS_PARALLEL_REQUESTS) as pool:
+        for url, kinds in zip(scripts, pool.map(_script_keys, scripts)):
+            add(kinds, url)
+    return findings
+
+
 def _open_main(url: str, guess_scheme: bool) -> tuple[str, probe.Response]:
     if guess_scheme:
         picked = probe.pick_scheme(url)
@@ -166,6 +220,8 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
 
     root = urljoin(main_url, "/")
     missing_page = urljoin(root, f"/llms-check-{uuid.uuid4().hex[:12]}")
+    raw_image = site_checks.preview_image(main)
+    image_url = urljoin(main_url, raw_image) if raw_image else None
     with ThreadPoolExecutor(max_workers=config.ANALYSIS_PARALLEL_REQUESTS) as pool:
         llms_txt = pool.submit(_fetch, urljoin(root, "/llms.txt"))
         llms_full = pool.submit(_fetch, urljoin(root, "/llms-full.txt"))
@@ -174,6 +230,9 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
         missing = pool.submit(_fetch, missing_page)
         https = pool.submit(https_state, main_url)
         pages = [pool.submit(_fetch, link) for link in links]
+        env = pool.submit(_fetch, urljoin(root, "/.env"), SERVICE_FILE_BYTES)
+        git = pool.submit(_fetch, urljoin(root, "/.git/HEAD"), SERVICE_FILE_BYTES)
+        image = pool.submit(image_state, image_url) if image_url else None
 
     robots_answer = robots.result()
     robots_txt = None
@@ -205,8 +264,13 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
             seen_bodies.add(digest)
         other_pages.append(site_checks.parse_page(link, answer.status, answer.body))
     all_pages = [main] + other_pages
+    keys = secret_key_findings([page for page in all_pages if page.status == 200])
+    env_url = urljoin(root, "/.env") if _service_file(env.result(), site_checks.is_env_file) else None
+    git_url = urljoin(root, "/.git/") if _service_file(git.result(), site_checks.is_git_head) else None
 
     advice = [
+        site_checks.check_secret_keys(keys),
+        site_checks.check_service_files(env_url, git_url),
         site_checks.check_closed_in_robots(robots_txt),
         site_checks.check_noindex(main, main_answer.headers),
         site_checks.check_https(https.result()),
@@ -216,6 +280,7 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
         # сайты с отдельной страницей для телефонов (lenta.ru) получали ложный совет.
         site_checks.check_titles(all_pages),
         site_checks.check_not_found(missing_status),
+        *site_checks.check_preview(main, image_url, image.result() if image else site_checks.IMAGE_UNKNOWN),
     ]
     files = offer_files(
         _site_file(llms_txt.result()), _site_file(llms_full.result()), has_sitemap, many_pages=bool(links)

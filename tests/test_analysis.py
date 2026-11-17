@@ -7,7 +7,10 @@ GOOD_HEAD = (
     "<title>{title}</title>"
     '<meta name="description" content="Описание">'
     '<meta name="viewport" content="width=device-width, initial-scale=1">'
+    '<meta property="og:title" content="{title}">'
+    '<meta property="og:image" content="https://example.com/og.png">'
 )
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 20
 TEXT = "Обычный текст страницы. " * 20
 
 
@@ -29,6 +32,7 @@ def site(**extra):
         "https://example.com/": html_page("https://example.com/", body='<a href="/a">A</a>' + TEXT),
         "https://example.com/a": html_page("https://example.com/a", title="Страница A"),
         "https://example.com/robots.txt": text_file("https://example.com/robots.txt", b"User-agent: *\nAllow: /\n"),
+        "https://example.com/og.png": Response(200, "image/png", PNG, {}, "https://example.com/og.png"),
     }
     answers.update(extra)
     return answers
@@ -39,10 +43,12 @@ def network(monkeypatch):
     """Подмена сети: url → Response или исключение. Неизвестный адрес — 404."""
     answers = {}
 
-    def fetch(url, user_agent=probe.USER_AGENT, timeout=None):
+    def fetch(url, user_agent=probe.USER_AGENT, timeout=None, max_bytes=None):
         answer = answers.get(url, Response(404, "text/html", b"", {}, url))
         if isinstance(answer, Exception):
             raise answer
+        if max_bytes and len(answer.body) > max_bytes:
+            return Response(answer.status, answer.content_type, answer.body[:max_bytes], answer.headers, answer.url)
         return answer
 
     monkeypatch.setattr(probe, "fetch", fetch)
@@ -149,10 +155,10 @@ def test_problems_become_advice(network):
     # Несуществующий адрес отвечает главной с кодом 200
     real_fetch = probe.fetch
 
-    def fetch(url, user_agent=probe.USER_AGENT, timeout=None):
+    def fetch(url, user_agent=probe.USER_AGENT, timeout=None, max_bytes=None):
         if "/llms-check-" in url:
             return Response(200, "text/html", b"<html></html>", {}, url)
-        return real_fetch(url, user_agent, timeout)
+        return real_fetch(url, user_agent, timeout, max_bytes)
 
     probe.fetch = fetch
     advice = analysis.analyze("http://example.com/")["advice"]
@@ -160,6 +166,7 @@ def test_problems_become_advice(network):
     assert [(item["group"], item["title"]) for item in advice] == [
         ("important", "Сайт не открывается по защищённому адресу https://"),
         ("important", "Часть страниц открывается с ошибкой"),
+        ("important", "Ссылка на сайт приходит без превью"),  # тегов превью на главной нет
         ("possible", "Главная страница скрыта от поиска"),
         ("possible", "Без скриптов на главной странице почти нет текста"),
         ("possible", "Нет заголовка или описания для поиска"),
@@ -171,6 +178,7 @@ def test_bad_certificate_on_https_version(network):
     network.update({
         "http://example.com/": html_page("http://example.com/"),
         "https://example.com/": BadCertificate("expired"),
+        "https://example.com/og.png": Response(200, "image/png", PNG, {}, "https://example.com/og.png"),
     })
     titles = [item["title"] for item in analysis.analyze("http://example.com/")["advice"]]
     assert titles == ["Сертификат https:// не проходит проверку"]
@@ -237,7 +245,9 @@ def test_big_llms_txt_cut_mid_line_is_still_standard(network, monkeypatch):
 def test_viewport_advice_is_switched_off(network):
     # Решение владельца 2026-11-12: совет «не настроен для телефонов» пока не показываем
     network["https://example.com/"] = Response(
-        200, "text/html", f"<html><head><title>T</title><meta name='description' content='d'></head>"
+        200, "text/html", f"<html><head><title>T</title><meta name='description' content='d'>"
+        f"<meta property='og:image' content='https://example.com/og.png'></head>"
         f"<body>{TEXT}</body></html>".encode(), {}, "https://example.com/",
     )
+    network["https://example.com/og.png"] = Response(200, "image/png", PNG, {}, "https://example.com/og.png")
     assert analysis.analyze("https://example.com/")["advice"] == []

@@ -4,6 +4,8 @@
 агента, утверждает владелец (docs/TASKS.md, 3.3.6).
 """
 
+import base64
+import json
 import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -57,6 +59,9 @@ class Page:
     text_chars: int = 0  # видимый текст без пробелов
     has_scripts: bool = False
     has_js_mount: bool = False  # есть контейнер под JS-приложение
+    scripts: list[str] = field(default_factory=list)  # src подключённых JS-файлов, как есть
+    inline_scripts: list[str] = field(default_factory=list)  # текст встроенных <script>
+    meta: dict[str, str] = field(default_factory=dict)  # og:* и twitter:* → content (первый)
 
 
 class _Parser(HTMLParser):
@@ -68,11 +73,16 @@ class _Parser(HTMLParser):
         self._hidden_depth = 0
         self._in_title = False
         self._title: list[str] = []
+        self._script: list[str] | None = None  # текст встроенного скрипта, пока он не закрыт
 
     def handle_starttag(self, tag, attrs):
         attrs = {name.lower(): (value or "") for name, value in attrs}
         if tag == "script":
             self.page.has_scripts = True
+            if attrs.get("src", "").strip():
+                self.page.scripts.append(attrs["src"].strip())
+            else:
+                self._script = []
         if attrs.get("id", "").strip().lower() in _JS_MOUNT_IDS:
             self.page.has_js_mount = True
         if tag == "body":  # </head> можно не писать — с <body> текст точно видимый
@@ -88,12 +98,19 @@ class _Parser(HTMLParser):
                 self.page.has_viewport = True
             elif name in ("robots", "googlebot", "yandex"):
                 self.page.robots_meta.append(content.lower())
+            # Теги превью: og:* пишут в property, twitter:* — в name, но часто путают
+            key = (attrs.get("property") or name).strip().lower()
+            if key.startswith(("og:", "twitter:")) and key not in self.page.meta:
+                self.page.meta[key] = content.strip()
         elif tag == "a" and attrs.get("href"):
             self.page.links.append(attrs["href"].strip())
         if tag in self._HIDDEN:
             self._hidden_depth += 1
 
     def handle_endtag(self, tag):
+        if tag == "script" and self._script is not None:
+            self.page.inline_scripts.append("".join(self._script))
+            self._script = None
         if tag == "title" and self._in_title:
             self._in_title = False
             self.page.title = " ".join("".join(self._title).split())
@@ -101,6 +118,8 @@ class _Parser(HTMLParser):
             self._hidden_depth -= 1
 
     def handle_data(self, data):
+        if self._script is not None:
+            self._script.append(data)
         if self._in_title:
             self._title.append(data)
         elif not self._hidden_depth:
@@ -119,6 +138,24 @@ def parse_page(url: str, status: int, body: bytes) -> Page:
     page = parser.page
     page.url, page.status = url, status
     return page
+
+
+def same_site_scripts(pages: list[Page], limit: int) -> list[str]:
+    """Полные адреса JS-файлов этого же сайта со страниц (сначала с главной), без повторов.
+
+    Чужие скрипты (счётчики, виджеты) не берём: ключ в них — не ключ владельца сайта.
+    """
+    result: list[str] = []
+    for page in pages:
+        host = urlparse(page.url).hostname or ""
+        for src in page.scripts:
+            url = urldefrag(urljoin(page.url, src)).url
+            parsed = urlparse(url)
+            if parsed.scheme in ("http", "https") and _same_site(parsed.hostname or "", host) and url not in result:
+                result.append(url)
+                if len(result) >= limit:
+                    return result
+    return result
 
 
 def looks_empty(body: bytes) -> bool:
@@ -436,3 +473,233 @@ def check_not_found(status_of_missing_page: int | None) -> Advice | None:
         ],
         group=POSSIBLE,  # так нарочно настраивают одностраничные приложения на JS
     )
+
+
+# --- Этап 5.1: секретные ключи и служебные файлы в открытом доступе ---
+#
+# Правила (docs/TASKS.md, 5.1): сам ключ нигде не показываем и не сохраняем — ни в ответе API,
+# ни в логах; находка — только вид ключа и где он. Публичные по задумке ключи (Firebase `AIza…`,
+# Supabase `anon`, Stripe `pk_…`) — не ошибка, их шаблоны сюда не попадают.
+
+
+@dataclass
+class KeyKind:
+    name: str  # как называем ключ пользователю
+    revoke: str  # где его отозвать — продолжение фразы «отзовите этот ключ …»
+    pattern: re.Pattern
+
+
+# Только секретные ключи с узнаваемым началом — чтобы не было ложных срабатываний
+# (список выбрал агент по ответу 5 владельца). Границы (?<![\w-]) / (?![\w-]) — ключ не
+# кусок более длинного слова.
+KEY_KINDS = (
+    KeyKind("OpenAI", "в личном кабинете OpenAI",
+            re.compile(r"(?<![\w-])sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}|(?<![\w-])sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}")),
+    KeyKind("Anthropic (Claude)", "в личном кабинете Anthropic",
+            re.compile(r"(?<![\w-])sk-ant-[a-z]+\d*-[A-Za-z0-9_-]{40,}")),
+    KeyKind("Stripe", "в личном кабинете Stripe", re.compile(r"(?<![\w-])(?:sk|rk)_live_[A-Za-z0-9]{20,}")),
+    KeyKind("Amazon Web Services", "в личном кабинете Amazon Web Services (раздел IAM)",
+            re.compile(r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}(?![A-Z0-9])")),
+    KeyKind("GitHub", "в настройках GitHub (Settings → Developer settings)",
+            re.compile(r"(?<![\w-])(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60,})")),
+    KeyKind("бота Telegram", "у @BotFather в Telegram (команда /revoke)",
+            re.compile(r"(?<![\w:-])\d{8,10}:AA[A-Za-z0-9_-]{33}(?![\w-])")),
+    KeyKind("Slack", "в настройках приложения Slack", re.compile(r"(?<![\w-])xox[bp]-[0-9A-Za-z-]{20,}")),
+    KeyKind("SendGrid", "в личном кабинете SendGrid",
+            re.compile(r"(?<![\w-])SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![\w-])")),
+    KeyKind("приватный ключ", "там, где он был выпущен (сертификат, сервисный аккаунт Google и т. п.)",
+            re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----")),
+)
+SERVICE_ROLE = KeyKind("Supabase (service_role)", "в настройках проекта Supabase (Settings → API)", re.compile(
+    r"(?<![\w-])eyJ[A-Za-z0-9_-]{10,}\.(eyJ[A-Za-z0-9_-]{10,})\.[A-Za-z0-9_-]{10,}"))
+
+MIN_DISTINCT_CHARS = 10  # «sk-proj-xxxxxxxx…» в документации — пример, а не ключ
+
+
+def _looks_random(secret: str) -> bool:
+    return len(set(secret)) >= MIN_DISTINCT_CHARS
+
+
+def _is_service_role(payload: str) -> bool:
+    """В JWT роль service_role — полный доступ к базе Supabase в обход всех правил."""
+    try:
+        data = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    return isinstance(data, dict) and data.get("role") == "service_role"
+
+
+def find_secret_keys(text: str) -> list[KeyKind]:
+    """Виды секретных ключей, найденных в тексте скрипта. Сами ключи не возвращаются."""
+    found = []
+    for kind in KEY_KINDS:
+        if any(_looks_random(match.group()) for match in kind.pattern.finditer(text)):
+            found.append(kind)
+    if any(_is_service_role(match.group(1)) for match in SERVICE_ROLE.pattern.finditer(text)):
+        found.append(SERVICE_ROLE)
+    return found
+
+
+def check_secret_keys(findings: list[tuple[KeyKind, str]]) -> Advice | None:
+    """Секретный ключ виден в коде сайта. findings — (вид ключа, адрес файла или страницы)."""
+    if not findings:
+        return None
+    details = [
+        f"В коде сайта найден секретный ключ {kind.name} (файл {where}). Его может найти любой "
+        "посетитель и пользоваться сервисом от вашего имени — например, за ваш счёт."
+        for kind, where in findings
+    ]
+    revoke = []
+    for kind, _ in findings:
+        if kind.revoke not in revoke:
+            revoke.append(kind.revoke)
+    details.append(
+        f"Что сделать: отзовите этот ключ и выпустите новый — {'; '.join(revoke)}. Новый ключ храните "
+        "только на сервере, а не в коде страницы. Если сайт сделан через конструктор или ИИ, "
+        "попросите его «перенести ключ на сервер»."
+    )
+    return Advice("Секретный ключ виден в коде сайта", details)
+
+
+_ENV_LINE = re.compile(r"^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=", re.MULTILINE)
+_GIT_HEAD = re.compile(rb"^(?:ref: refs/|[0-9a-f]{40}\s*$)")
+
+
+def is_env_file(body: bytes) -> bool:
+    """Ответ похож на настоящий .env: не HTML и есть строки вида ИМЯ=значение.
+
+    Сайты, которые на любой адрес отдают главную, сюда не попадают — у них HTML.
+    """
+    head = body[:4096].lstrip().lower()
+    if not head or head.startswith((b"<", b"{")):
+        return False
+    return bool(_ENV_LINE.search(body[:4096].decode("utf-8", errors="ignore")))
+
+
+def is_git_head(body: bytes) -> bool:
+    """Ответ похож на настоящий .git/HEAD: «ref: refs/heads/…» или хеш коммита."""
+    return bool(_GIT_HEAD.match(body[:200].strip()))
+
+
+def check_service_files(env_url: str | None, git_url: str | None) -> Advice | None:
+    """Служебные файлы сайта открыты всем: /.env, папка /.git. Аргумент — адрес, если открыт."""
+    details = []
+    if env_url:
+        details.append(f"По адресу {env_url} открыт файл .env — в нём обычно лежат пароли и ключи.")
+    if git_url:
+        details.append(f"По адресу {git_url} открыта папка .git — в ней весь исходный код сайта.")
+    if not details:
+        return None
+    details.append(
+        "Что сделать: удалите эти файлы с сервера или закройте к ним доступ в настройках хостинга. "
+        "Пароли и ключи из .env замените на новые — их могли уже скачать."
+    )
+    return Advice("Служебные файлы сайта открыты всем", details)
+
+
+# --- Этап 5.2: превью ссылки в мессенджерах ---
+
+# Названия-заготовки из шаблонов (Vite, Create React App, Next.js, Lovable, v0). Сравниваем
+# заголовок целиком, а не по куску слова: сайт вправе упоминать «React» или «Lovable».
+_TEMPLATE_TITLES = {
+    "react app", "vite app", "vite + react", "vite + react + ts", "vite + vue", "vite + vue + ts",
+    "vite + svelte", "vite + svelte + ts", "vite + preact", "vite + preact + ts", "vite + lit",
+    "create next app", "lovable app", "lovable generated project", "v0 app", "my v0 project",
+}
+_TEMPLATE_IMAGES = ("lovable.dev/opengraph-image",)  # картинка-заглушка Lovable
+
+
+def preview_image(main: Page) -> str | None:
+    """Адрес картинки превью как он записан на странице (og:image, иначе twitter:image)."""
+    for key in ("og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src"):
+        if main.meta.get(key):
+            return main.meta[key]
+    return None
+
+
+def template_leftovers(main: Page) -> list[str]:
+    """Надписи из шаблона, которые остались в заголовке или превью."""
+    found = []
+    for value in (main.title, main.meta.get("og:title"), main.meta.get("og:description"), main.meta.get("twitter:title")):
+        if value and " ".join(value.split()).lower() in _TEMPLATE_TITLES and value not in found:
+            found.append(value)
+    return found
+
+
+def template_image(main: Page) -> bool:
+    """Картинка превью — заглушка из шаблона."""
+    image = (preview_image(main) or "").lower()
+    return any(marker in image for marker in _TEMPLATE_IMAGES)
+
+
+# Состояние картинки превью, которое выясняет analysis.py запросом к ней
+IMAGE_OK = "ok"
+IMAGE_WEBP = "webp"
+IMAGE_BROKEN = "broken"  # не открылась или это не картинка
+IMAGE_UNKNOWN = "unknown"  # проверить не получилось по нашей причине — молчим
+
+OG_TAGS = (
+    '<meta property="og:title" content="…">\n'
+    '<meta property="og:description" content="…">\n'
+    '<meta property="og:image" content="https://…">'
+)
+
+
+def image_kind(content_type: str, body: bytes) -> str:
+    """Что лежит по адресу картинки: IMAGE_OK, IMAGE_WEBP или IMAGE_BROKEN (не картинка)."""
+    if body[:4] == b"RIFF" and body[8:12] == b"WEBP" or "image/webp" in content_type.lower():
+        return IMAGE_WEBP
+    signatures = (b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"BM", b"<svg", b"<?xml")
+    if content_type.lower().startswith("image/") or body.lstrip()[:5].startswith(signatures):
+        return IMAGE_OK
+    if body[4:12] in (b"ftypavif", b"ftypheic"):
+        return IMAGE_OK
+    return IMAGE_BROKEN
+
+
+def check_preview(main: Page, image_url: str | None, image_state: str) -> list[Advice]:
+    """Превью ссылки в мессенджерах (ответы 7–9 владельца по этапу 5).
+
+    image_url — полный адрес картинки (уже собранный из того, что на странице), image_state —
+    что по нему лежит. Важное: превью нет или картинка не открывается. Возможное: WebP, неполный
+    адрес или http, заготовки шаблона.
+    """
+    result = []
+    raw_image = preview_image(main)
+    if not raw_image:
+        reason = (
+            "На странице нет тегов для превью."
+            if not main.meta.get("og:title")
+            else "На странице нет картинки для превью (тега og:image)."
+        )
+    elif image_state == IMAGE_BROKEN:
+        reason = f"Картинка для превью не открывается — {image_url}."
+    else:
+        reason = ""
+    if reason:
+        result.append(Advice(
+            "Ссылка на сайт приходит без превью",
+            [
+                "Когда ссылку на сайт отправляют в Telegram, WhatsApp или ВКонтакте, под ней не "
+                f"появляется картинка с названием. {reason}",
+                "Что сделать: добавьте в <head> главной страницы теги ниже, подставив свои название, "
+                "описание и полный адрес картинки (лучше JPG или PNG размером 1200×630).",
+            ],
+            code=OG_TAGS,
+        ))
+
+    details = []
+    if raw_image and image_state == IMAGE_WEBP:
+        details.append("Картинка для превью в формате WebP — часть мессенджеров её не показывает. "
+                       "Сохраните её в JPG или PNG.")
+    if raw_image and not raw_image.lower().startswith("https://"):
+        details.append("Адрес картинки неполный или без https — некоторые мессенджеры её не найдут. Укажите "
+                       "полный адрес, начиная с https://.")
+    for text in template_leftovers(main):
+        details.append(f"В заголовке или превью осталась надпись из шаблона: «{text}». Замените её "
+                       "на название своего сайта.")
+    if template_image(main):
+        details.append("Картинка для превью — заглушка из шаблона Lovable. Замените её на свою.")
+    if details:
+        result.append(Advice("Превью ссылки может выглядеть не так, как задумано", details, group=POSSIBLE))
+    return result

@@ -139,14 +139,19 @@ def _headers(message) -> dict[str, str]:
     return {name.lower(): value for name, value in message.items()} if message else {}
 
 
-def fetch(url: str, user_agent: str = USER_AGENT, timeout: float | None = None) -> Response:
-    """GET-запрос. Любой HTTP-ответ (и 403, и 500) возвращается; без ответа — NoAnswer/Unusable."""
+def fetch(
+    url: str, user_agent: str = USER_AGENT, timeout: float | None = None, max_bytes: int = MAX_BODY_BYTES
+) -> Response:
+    """GET-запрос. Любой HTTP-ответ (и 403, и 500) возвращается; без ответа — NoAnswer/Unusable.
+
+    Тело читается не больше max_bytes — остальное не скачиваем.
+    """
     request = urllib.request.Request(url, headers={"User-Agent": user_agent})
     timeout = timeout or config.REQUEST_TIMEOUT_SECONDS
     try:
         with _opener.open(request, timeout=timeout) as resp:
             headers = _headers(resp.headers)
-            body = resp.read(MAX_BODY_BYTES)
+            body = resp.read(max_bytes)
             return Response(resp.status, headers.get("content-type", ""), body, headers, resp.url)
     except urllib.error.HTTPError as exc:
         with exc:
