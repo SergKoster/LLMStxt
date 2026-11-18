@@ -360,9 +360,18 @@ function mcp_site_call($name, $args, $config)
             }
             arsort($scores);
             $lines = array();
-            foreach (array_slice(array_keys($scores), 0, mcp_limit($args)) as $url) {
+            $seen = array(); // одна страница по двум адресам (/ и /index.html) — один результат
+            foreach (array_keys($scores) as $url) {
                 $page = $cache['pages'][$url];
+                $key = md5($page['title'] . '|' . $page['text']);
+                if (isset($seen[$key])) {
+                    continue;
+                }
+                $seen[$key] = true;
                 $lines[] = '- ' . $page['title'] . "\n  " . $url . "\n  " . mcp_snippet($page['text'], $words);
+                if (count($lines) >= mcp_limit($args)) {
+                    break;
+                }
             }
             return ($lines ? implode("\n", $lines) : 'Ничего не найдено.') . mcp_coverage_note($cache);
 

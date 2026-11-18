@@ -66,6 +66,21 @@ def test_shop_with_blog_and_booking_is_recommended():
     assert mcp.offer(signals) == (True, "Нашли на сайте каталог товаров, статьи и онлайн-запись: ассистентам будет что искать.")
 
 
+def test_only_own_links_count():
+    """Ссылка на чужой каталог (cbr.ru → RuStore) и рубрика «store» — не каталог сайта."""
+    main = page('<a href="https://www.rustore.ru/catalog/app/x">RuStore</a><a href="/news/category/store/">Store</a>'
+                '<p>Новости WooCommerce</p>')
+    signals = mcp.site_signals([main], b"<p>WooCommerce</p>")
+    assert not signals.products and not signals.woocommerce and signals.articles
+
+
+def test_relative_and_language_prefixed_links_count():
+    main = page('<a href="catalogue/category/books_1/index.html">Books</a><a href="/ru/articles/">Статьи</a>',
+                url="https://books.example/index.html")
+    signals = mcp.site_signals([main], b"")
+    assert signals.products and signals.articles
+
+
 def test_wordpress_with_woocommerce():
     body = b'<link href="/wp-content/plugins/woocommerce/style.css">'
     signals = mcp.site_signals([page(body.decode())], body)

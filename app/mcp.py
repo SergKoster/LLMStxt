@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from app import config, site_checks
 
@@ -44,10 +44,13 @@ _GENERATOR_REVERSED = re.compile(rb'<meta[^>]+content=["\']([^"\']+)["\'][^>]*na
 _PRODUCT_TYPES = {"Product", "Offer", "AggregateOffer", "ProductGroup"}
 _ARTICLE_TYPES = {"Article", "BlogPosting", "NewsArticle", "Blog"}
 _SERVICE_TYPES = {"Service", "OfferCatalog"}
-_PRODUCT_PATHS = re.compile(r"/(product|products|catalog|katalog|shop|tovar|tovary|magazin)(/|$)", re.I)
-_ARTICLE_PATHS = re.compile(r"/(blog|news|novosti|stati|statya|articles?|journal|zhurnal)(/|$)", re.I)
-_ACCOUNT_PATHS = re.compile(r"/(my-account|account|lk|cabinet|kabinet|login|profile|signin)(/|$|\?)", re.I)
-_CONTACT_PATHS = re.compile(r"/(contacts?|kontakty?|kontakti)(/|$|\.)", re.I)
+# Начало пути своей ссылки, можно после языка («/ru/articles/»). Ссылки на чужие сайты не считаем:
+# у cbr.ru ссылка на каталог RuStore — не каталог самого сайта.
+_LANG = r"^/(?:[a-z]{2}(?:-[a-z]{2})?/)?"
+_PRODUCT_PATHS = re.compile(_LANG + r"(product|products|catalog|catalogue|katalog|shop|tovar|tovary|magazin)(/|$)", re.I)
+_ARTICLE_PATHS = re.compile(_LANG + r"(blog|news|novosti|stati|statya|articles?|journal|zhurnal)(/|$)", re.I)
+_ACCOUNT_PATHS = re.compile(_LANG + r"(my-account|account|lk|cabinet|kabinet|login|profile|signin)(/|$)", re.I)
+_CONTACT_PATHS = re.compile(_LANG + r"(contacts?|kontakty?|kontakti)(/|$|\.)", re.I)
 _BOOKING_HOSTS = (
     ("yclients.com", "YCLIENTS"), ("dikidi.net", "Dikidi"), ("dikidi.ru", "Dikidi"), ("calendly.com", "Calendly"),
     ("sonline.su", "Sonline"), ("easyweek.io", "EasyWeek"), ("easyweek.ru", "EasyWeek"), ("simplybook.", "SimplyBook"),
@@ -90,6 +93,23 @@ def _constructor(main_url: str, body: bytes) -> str:
     return ""
 
 
+def _host(url: str) -> str:
+    return (urlparse(url).hostname or "").lower().removeprefix("www.")
+
+
+def _own_paths(page: site_checks.Page) -> list[str]:
+    """Пути ссылок страницы на этот же сайт (относительные ссылки — тоже)."""
+    host = _host(page.url)
+    paths = []
+    for link in page.links:
+        if link.startswith(("tel:", "mailto:", "javascript:", "#")):
+            continue
+        full = urljoin(page.url, link)
+        if _host(full) == host:
+            paths.append(urlparse(full).path)
+    return paths
+
+
 def site_signals(pages: list[site_checks.Page], main_body: bytes) -> Signals:
     """Признаки по главной (первая в списке) и остальным страницам. В сеть не ходит."""
     signals = Signals()
@@ -100,16 +120,18 @@ def site_signals(pages: list[site_checks.Page], main_body: bytes) -> Signals:
         signals.constructor = _constructor(main.url, main_body)
         if signals.constructor:
             signals.platform = "constructor"
-    signals.woocommerce = b"woocommerce" in main_body[:524288].lower()
+    # Папка плагина, а не слово: «WooCommerce» может встретиться просто в тексте новости
+    signals.woocommerce = b"/plugins/woocommerce/" in main_body[:524288].lower()
 
     types: set[str] = set()
     links: list[str] = []
     embeds: list[str] = []
+    paths: list[str] = []
     for page in pages:
         types |= page.schema_types
         links += page.links
         embeds += page.frames + page.scripts + page.links
-    paths = [urlparse(link).path for link in links if not link.startswith(("tel:", "mailto:"))]
+        paths += _own_paths(page)
 
     signals.products = bool(types & _PRODUCT_TYPES) or signals.woocommerce or any(_PRODUCT_PATHS.search(p) for p in paths)
     signals.articles = bool(types & _ARTICLE_TYPES) or any(_ARTICLE_PATHS.search(p) for p in paths)
@@ -118,7 +140,7 @@ def site_signals(pages: list[site_checks.Page], main_body: bytes) -> Signals:
     signals.contacts = any(link.startswith(("tel:", "mailto:")) for link in links) or any(
         _CONTACT_PATHS.search(p) for p in paths
     )
-    signals.account = any(_ACCOUNT_PATHS.search(link) for link in links)
+    signals.account = any(_ACCOUNT_PATHS.search(p) for p in paths)
     for embed in embeds:
         host = (urlparse(embed if "//" in embed else "").hostname or "").lower()
         for marker, name in _BOOKING_HOSTS:
@@ -432,8 +454,12 @@ def server_config(site_url: str, answers: Answers) -> dict:
 
 def _php_part(name: str) -> str:
     """Файл шаблона без открывающего <?php — части склеиваются в один файл."""
-    text = (TEMPLATES_DIR / name).read_text(encoding="utf-8")
-    return re.sub(r"^<\?php\s*\n", "", text, count=1)
+    return re.sub(r"^<\?php\s*\n", "", _template(name), count=1)
+
+
+def _template(name: str) -> str:
+    """Текст шаблона с переносами LF: git на Windows может отдать файл с CRLF."""
+    return (TEMPLATES_DIR / name).read_text(encoding="utf-8").replace("\r\n", "\n")
 
 
 def render_php(template: str, server: dict) -> str:
@@ -445,7 +471,7 @@ def render_php(template: str, server: dict) -> str:
     settings = json.dumps(server, ensure_ascii=False, indent=4)
     if re.search(r"^\s*JSON\b", settings, re.M):  # не бывает: строки JSON в кавычках
         raise ValueError("Настройки ломают nowdoc")
-    head = (TEMPLATES_DIR / "header.php").read_text(encoding="utf-8")
+    head = _template("header.php")
     head = head.replace("%SITE%", server["site_url"]).replace("%DATE%", server["generated"])
     head = head.replace("%SETTINGS%", settings)
     return head + "\n" + _php_part(f"{template}.php") + "\n" + _php_part("core.php")
