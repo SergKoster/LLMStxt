@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import analysis, config, limits, tasks
+from app import analysis, config, limits, mcp, tasks
 from app.cleanup import cleanup_loop
 from app.validation import UrlError, scheme_given, validate_url
 
@@ -97,6 +97,7 @@ class AnalyzeRequest(BaseModel):
 class GenerateRequest(BaseModel):
     url: str
     files: list[str] = [config.LLMS_FILE]  # что генерировать; по умолчанию — как в задании
+    mcp: dict | None = None  # ответы анкеты MCP-сервера, если он выбран (этап 8)
 
 
 def _error(status_code: int, text: str) -> JSONResponse:
@@ -173,6 +174,13 @@ def start_generation(body: GenerateRequest, background: BackgroundTasks, request
     files = [name for name in config.AVAILABLE_FILES if name in body.files]
     if not files or set(body.files) - set(config.AVAILABLE_FILES):
         return _error(422, "Выберите, что сгенерировать.")
+    mcp_order = None
+    if config.MCP_FILE in files:
+        try:
+            answers = mcp.parse_answers(body.mcp)
+            mcp_order = tasks.McpOrder(answers, mcp.plan(answers))
+        except mcp.McpError as exc:
+            return _error(422, str(exc))
 
     user, site = _user(request), _site(url)
     try:
@@ -189,7 +197,7 @@ def start_generation(body: GenerateRequest, background: BackgroundTasks, request
         limits.give_back(limits.GENERATE, user, site)
         return _error(429, BUSY)
 
-    background.add_task(tasks.run_task, task_id, url, files, not scheme_given(body.url))
+    background.add_task(tasks.run_task, task_id, url, files, not scheme_given(body.url), mcp_order)
     return {"task_id": task_id, "status": tasks.PROCESSING}
 
 

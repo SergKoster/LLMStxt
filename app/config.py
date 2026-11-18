@@ -12,7 +12,9 @@ OUTPUT_DIR = Path(os.getenv("LLMS_OUTPUT_DIR", Path(tempfile.gettempdir()) / "ll
 LLMS_FILE = "llms.txt"
 FULL_FILE = "llms-full.txt"
 SITEMAP_FILE = "sitemap.xml"
-AVAILABLE_FILES = (LLMS_FILE, FULL_FILE, SITEMAP_FILE)  # в этом порядке файлы лежат в архиве
+MCP_FILE = "MCP-сервер"  # этап 8: mcp.php, инструкция и, если нужно, промпты — всегда архивом
+AVAILABLE_FILES = (LLMS_FILE, FULL_FILE, SITEMAP_FILE, MCP_FILE)  # в этом порядке файлы лежат в архиве
+CRAWL_FILES = (LLMS_FILE, FULL_FILE, SITEMAP_FILE)  # для них нужен обход сайта (llms-gen)
 ARCHIVE_NAME = "llms.zip"  # отдаётся, когда выбрано больше одного файла
 INSTRUCTION_NAME = "ИНСТРУКЦИЯ.txt"  # кладётся в архив рядом с файлами
 
@@ -36,6 +38,12 @@ FILE_ABOUT = {
         "быстрее находит все страницы сайта. Положите файл в корень сайта, чтобы он открывался по "
         "адресу ваш-сайт/sitemap.xml, добавьте в robots.txt строку «Sitemap: ваш-сайт/sitemap.xml» "
         "и отправьте карту в Яндекс.Вебмастер и Google Search Console."
+    ),
+    # Черновик агента (docs/TASKS.md, этап 8)
+    MCP_FILE: (
+        "Через него ChatGPT, Claude и другие ассистенты берут с вашего сайта свежие данные: товары, "
+        "цены, наличие, статьи, контакты. Загрузите файл на хостинг и подключите ссылку на него в "
+        "ассистенте. На конструкторах (Tilda, Wix) не работает."
     ),
 }
 

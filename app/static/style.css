@@ -158,3 +158,15 @@ header h1 { margin: 0; font-size: 1.8em; line-height: 1.2; color: var(--accent);
 .about p { margin: 4px 0; }
 .url-label { margin-top: 8px; font-weight: 600; }
 input::placeholder { color: var(--muted); }
+
+/* Анкета MCP-сервера */
+#mcp-form { display: flex; flex-direction: column; gap: 12px; padding-left: 22px; }
+#mcp-form[hidden], .question[hidden] { display: none; }
+.question { margin: 0; padding: 0; border: 0; }
+.question legend { padding: 0; margin-bottom: 4px; font-weight: 600; }
+.question .option { display: block; padding: 2px 0; }
+.question input { margin: 0 6px 0 0; accent-color: var(--accent); }
+.question textarea { width: 100%; box-sizing: border-box; margin-top: 4px; font: inherit; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; }
+.muted { color: var(--muted); }
+.ai-note { margin-top: 4px; font-size: 0.9em; color: var(--muted); }
+.copy { margin-left: 4px; padding: 2px 10px; font-size: 0.95em; font-weight: 400; }

@@ -1,5 +1,7 @@
 const POLL_INTERVAL_MS = 3000;
 const ARCHIVE_NAME = "llms.zip";
+const MCP_FILE = "MCP-сервер"; // всегда архивом: к mcp.php нужна инструкция
+const COPIED_MS = 2000;
 
 const $ = (id) => document.getElementById(id);
 
@@ -30,6 +32,7 @@ const doneText = $("done-text");
 const downloadLink = $("download");
 const instructionNote = $("instruction-note");
 const sitemapNote = $("sitemap-note");
+const mcpForm = $("mcp-form");
 
 let analysis = null; // ответ POST /analyze для текущего адреса
 let fileRows = []; // {box, status} для каждого файла
@@ -190,6 +193,7 @@ function fileRow(file, index) {
   children.push(status, element("div", { className: "reason", textContent: file.reason }));
 
   fileRows.push({ box, status });
+  if (file.name === MCP_FILE) box.addEventListener("change", () => (mcpForm.hidden = !box.checked));
   return element("li", {}, children);
 }
 
@@ -197,7 +201,94 @@ function showResult(data) {
   showReport(data.advice);
   fileRows = [];
   filesList.replaceChildren(...data.files.map(fileRow));
+  buildMcpForm(data.mcp);
+  const mcpRow = fileRows.find((row) => row.box.value === MCP_FILE);
+  mcpForm.hidden = !(mcpRow && mcpRow.box.checked);
   result.hidden = false;
+}
+
+// --- Анкета MCP-сервера ---
+
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  // Страница по http: буфер обмена через выделение текста
+  const area = element("textarea", { value: text });
+  document.body.append(area);
+  area.select();
+  const ok = document.execCommand("copy");
+  area.remove();
+  return ok ? Promise.resolve() : Promise.reject();
+}
+
+function aiHint(form, prompt) {
+  const button = element("button", { type: "button", className: "copy", textContent: form.copy_button });
+  button.addEventListener("click", () => {
+    copyText(prompt).then(() => {
+      button.textContent = "Скопировано";
+      setTimeout(() => (button.textContent = form.copy_button), COPIED_MS);
+    }, () => {});
+  });
+  return element("p", { className: "ai-note" }, [`${form.ai_note} `, button]);
+}
+
+function questionBlock(form, question) {
+  const given = form.prefill[question.id];
+  const always = question.always || [];
+  const options = question.options.map(([value, text]) => {
+    const fixed = always.includes(value);
+    const checked = question.type === "radio" ? given === value : fixed || (Array.isArray(given) && given.includes(value));
+    const box = element("input", { type: question.type, name: `mcp-${question.id}`, value, checked, disabled: fixed });
+    if (fixed) box.dataset.fixed = "1";
+    const label = [box, ` ${text}`];
+    if (fixed) label.push(element("span", { className: "muted", textContent: ` — ${question.always_note}` }));
+    return element("label", { className: "option" }, label);
+  });
+  const children = [element("legend", { textContent: question.text }), ...options];
+  if (question.other) {
+    children.push(element("label", { className: "option", textContent: question.other }));
+    children.push(element("textarea", { name: `mcp-${question.id}-other`, rows: 3, maxLength: 500 }));
+  }
+  if (question.ai_prompt) children.push(aiHint(form, question.ai_prompt));
+  const block = element("fieldset", { className: "question" }, children);
+  block.dataset.id = question.id;
+  return block;
+}
+
+function mcpAnswers() {
+  const answers = {};
+  for (const block of mcpForm.querySelectorAll(".question")) {
+    if (block.hidden) continue;
+    const id = block.dataset.id;
+    const boxes = [...block.querySelectorAll(`input[name="mcp-${id}"]`)];
+    if (boxes[0].type === "radio") {
+      const picked = boxes.find((box) => box.checked);
+      if (picked) answers[id] = picked.value;
+    } else {
+      answers[id] = boxes.filter((box) => box.checked).map((box) => box.value);
+    }
+    const other = block.querySelector("textarea");
+    if (other) answers[`${id}_other`] = other.value;
+  }
+  return answers;
+}
+
+// Вопрос с show_if виден, только если в другом вопросе отмечен один из нужных ответов.
+function updateShown(questions) {
+  const answers = mcpAnswers();
+  for (const question of questions) {
+    if (!question.show_if) continue;
+    const block = mcpForm.querySelector(`.question[data-id="${question.id}"]`);
+    block.hidden = !Object.entries(question.show_if).every(([other, values]) => {
+      const given = answers[other];
+      return Array.isArray(given) && given.some((value) => values.includes(value));
+    });
+  }
+}
+
+function buildMcpForm(form) {
+  mcpForm.replaceChildren(...form.questions.map((question) => questionBlock(form, question)));
+  mcpForm.onchange = () => updateShown(form.questions);
+  updateShown(form.questions);
 }
 
 document.addEventListener("click", (event) => {
@@ -224,6 +315,9 @@ function setGenerating(state, text) {
   analyzeButton.disabled = busy;
   input.disabled = busy;
   for (const row of fileRows) row.box.disabled = busy;
+  for (const field of mcpForm.querySelectorAll("input, textarea")) {
+    field.disabled = busy || field.dataset.fixed === "1"; // «не показываем никогда» не снимается
+  }
   if (state === "loading") setFileStatus("генерируется");
   else if (state === "done") setFileStatus("сгенерирован");
   else setFileStatus("");
@@ -231,7 +325,7 @@ function setGenerating(state, text) {
 
 // partialPages — сколько страниц в неполной карте сайта (заголовок X-Sitemap-Partial), иначе null
 function offerFile(blob, partialPages) {
-  const isArchive = chosen.length > 1;
+  const isArchive = chosen.length > 1 || chosen.includes(MCP_FILE);
   if (fileUrl) URL.revokeObjectURL(fileUrl);
   fileUrl = URL.createObjectURL(blob);
   downloadLink.href = fileUrl;
@@ -284,7 +378,8 @@ generateForm.addEventListener("submit", async (event) => {
     const response = await fetch("/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: analysis.url, files }), // адрес уже со схемой, которую выбрал анализ
+      // адрес уже со схемой, которую выбрал анализ
+      body: JSON.stringify({ url: analysis.url, files, ...(files.includes(MCP_FILE) ? { mcp: mcpAnswers() } : {}) }),
     });
     const data = await response.json();
     if (!response.ok || !data.task_id) {

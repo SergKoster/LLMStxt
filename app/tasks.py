@@ -10,8 +10,8 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from app import config
-from app.generator import GenerationError, generate
+from app import config, mcp
+from app.generator import GenerationError, Produced, generate
 
 log = logging.getLogger("llms.tasks")
 
@@ -61,13 +61,27 @@ def find_result(task_id: str) -> tuple[Path, str] | None:
     return None
 
 
-def instruction_text(files: list[str], sitemap_partial: int | None = None) -> str:
+@dataclass
+class McpOrder:
+    """Что пользователь ответил в анкете MCP-сервера и что ему за это положено."""
+
+    answers: mcp.Answers
+    plan: mcp.Plan
+
+
+def instruction_text(
+    files: list[str], sitemap_partial: int | None = None, mcp_section: str | None = None
+) -> str:
     """Файл-инструкция для архива: что за файлы внутри и что с ними делать.
 
     Переносы строк CRLF — чтобы старый Блокнот Windows не склеил текст в одну строку.
+    mcp_section — готовый раздел про MCP-сервер (mcp.instruction_text).
     """
     parts = []
     for name in files:
+        if name == config.MCP_FILE:
+            parts.append(mcp_section or "")
+            continue
         about = config.FILE_ABOUT[name]
         if name == config.SITEMAP_FILE and sitemap_partial:
             about += " " + config.SITEMAP_PARTIAL_NOTE.format(pages=sitemap_partial)
@@ -75,18 +89,44 @@ def instruction_text(files: list[str], sitemap_partial: int | None = None) -> st
     return "\r\n\r\n".join(parts) + "\r\n"
 
 
-def _pack(task_id: str, produced: dict[str, Path], files: list[str], sitemap_partial: int | None = None) -> None:
-    """Один выбранный файл отдаём как есть, несколько — одним zip-архивом."""
-    if len(files) == 1:
+def _pack(
+    task_id: str,
+    produced: dict[str, Path],
+    files: list[str],
+    sitemap_partial: int | None = None,
+    mcp_files: dict[str, str] | None = None,
+    mcp_section: str | None = None,
+) -> None:
+    """Один выбранный файл отдаём как есть, несколько — одним zip-архивом.
+
+    MCP-сервер — всегда архивом: к mcp.php нужна инструкция. mcp_files — {имя: текст}.
+    """
+    if len(files) == 1 and config.MCP_FILE not in files:
         os.replace(produced[files[0]], config.OUTPUT_DIR / f"{task_id}{_SUFFIX_BY_FILE[files[0]]}")
         return
     archive = config.OUTPUT_DIR / f"{task_id}.zip"
     part = archive.with_name(archive.name + ".part")  # чтобы не отдать недописанный архив
     with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as zf:
         for name in files:
-            zf.write(produced[name], arcname=name)
-        zf.writestr(config.INSTRUCTION_NAME, instruction_text(files, sitemap_partial))
+            if name == config.MCP_FILE:
+                for mcp_name, text in (mcp_files or {}).items():
+                    zf.writestr(mcp_name, text.encode("utf-8"))
+            else:
+                zf.write(produced[name], arcname=name)
+        zf.writestr(config.INSTRUCTION_NAME, instruction_text(files, sitemap_partial, mcp_section))
     os.replace(part, archive)
+
+
+def mcp_files(url: str, order: McpOrder) -> tuple[dict[str, str], str]:
+    """Файлы MCP-сервера для архива и раздел инструкции.
+
+    Шаблон для промптов без готового файла — «страницы»: его проще всего перенести на другой хостинг.
+    """
+    server = mcp.server_config(url, order.answers)
+    files = {mcp.PHP_FILE: mcp.render_php(order.plan.template or "pages", server)}
+    if order.plan.prompts:
+        files[mcp.PROMPTS_FILE] = mcp.prompts_text(server["site_url"], order.answers, order.plan)
+    return files, mcp.instruction_text(url, order.answers, order.plan)
 
 
 def output_size(directory: Path) -> int:
@@ -130,17 +170,26 @@ def _finish(task_id: str, status: str, error: str = "", sitemap_partial: int | N
             task.sitemap_partial = sitemap_partial
 
 
-def run_task(task_id: str, url: str, files: list[str], guess_scheme: bool = False) -> None:
-    """Фоновая функция: запускается через BackgroundTasks в отдельном потоке."""
+def run_task(
+    task_id: str, url: str, files: list[str], guess_scheme: bool = False, mcp_order: McpOrder | None = None
+) -> None:
+    """Фоновая функция: запускается через BackgroundTasks в отдельном потоке.
+
+    Обход сайта (llms-gen) — только если выбран хотя бы один файл, которому он нужен.
+    """
     work_dir = config.OUTPUT_DIR / f"{task_id}.work"
     with _slots:
         try:
             want_sitemap = config.SITEMAP_FILE in files
-            produced = generate(
-                url, work_dir, full=config.FULL_FILE in files, guess_scheme=guess_scheme, sitemap=want_sitemap
-            )
+            if any(name in config.CRAWL_FILES for name in files):
+                produced = generate(
+                    url, work_dir, full=config.FULL_FILE in files, guess_scheme=guess_scheme, sitemap=want_sitemap
+                )
+            else:
+                produced = Produced()
             sitemap_partial = produced.sitemap_partial if want_sitemap else None
-            _pack(task_id, produced, files, sitemap_partial)
+            extra, section = mcp_files(url, mcp_order) if mcp_order else ({}, None)
+            _pack(task_id, produced, files, sitemap_partial, extra, section)
         except GenerationError as exc:
             _finish(task_id, ERROR, str(exc))
         except Exception:

@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from urllib.parse import urljoin, urlparse
 
-from app import config, probe, site_checks
+from app import config, mcp, probe, site_checks
 
 log = logging.getLogger("llms.analysis")
 
@@ -87,11 +87,16 @@ def _is_sitemap(answer: probe.Response | Exception) -> bool:
 
 
 def offer_files(
-    llms_txt: bytes | None, llms_full: bytes | None, has_sitemap: bool = False, many_pages: bool = True
+    llms_txt: bytes | None,
+    llms_full: bytes | None,
+    has_sitemap: bool = False,
+    many_pages: bool = True,
+    signals: mcp.Signals | None = None,
 ) -> list[FileOffer]:
     """Правила рекомендаций (ответы владельца 2–4 по этапу 3 и 1 по этапу 4, docs/TASKS.md).
 
     many_pages — с главной есть ссылки на другие страницы этого же сайта.
+    signals — признаки сайта для пункта «MCP-сервер» (этап 8).
     """
     if llms_txt is None:
         llms = FileOffer(config.LLMS_FILE, True, NO_LLMS, "")
@@ -109,7 +114,8 @@ def offer_files(
         sitemap = FileOffer(config.SITEMAP_FILE, True, NO_SITEMAP, "")
     else:
         sitemap = FileOffer(config.SITEMAP_FILE, False, NO_SITEMAP_ONE_PAGE, "")
-    offers = [llms, full, sitemap]
+    recommended, reason = mcp.offer(signals or mcp.Signals())
+    offers = [llms, full, sitemap, FileOffer(config.MCP_FILE, recommended, reason, "")]
     for offer in offers:
         offer.about = config.FILE_ABOUT[offer.name]
     return offers
@@ -301,8 +307,10 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
         site_checks.check_not_found(missing_status),
         *site_checks.check_preview(main, image_url, image.result() if image else site_checks.IMAGE_UNKNOWN),
     ]
+    signals = mcp.site_signals([page for page in all_pages if page.status == 200] or [main], main_answer.body)
     files = offer_files(
-        _site_file(llms_txt.result()), _site_file(llms_full.result()), has_sitemap, many_pages=bool(links)
+        _site_file(llms_txt.result()), _site_file(llms_full.result()), has_sitemap, many_pages=bool(links),
+        signals=signals,
     )
     return {
         "status": "done",
@@ -312,4 +320,5 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
         "advice": [asdict(item) for item in sorted(filter(None, advice), key=lambda a: a.group != site_checks.IMPORTANT)],
         "instruction": config.INSTRUCTION_NAME,  # имя инструкции в архиве — для подписи на странице
         "sitemap_partial_note": config.SITEMAP_PARTIAL_NOTE,  # пометка о неполной карте, {pages} — число страниц
+        "mcp": mcp.form(signals),  # анкета MCP-сервера с подставленными ответами
     }

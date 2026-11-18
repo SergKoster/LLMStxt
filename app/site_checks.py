@@ -64,6 +64,8 @@ class Page:
     inline_scripts: list[str] = field(default_factory=list)  # текст встроенных <script>
     meta: dict[str, str] = field(default_factory=dict)  # og:* и twitter:* → content (первый)
     visible_text: str = ""  # видимый текст без <pre>/<code> (примеры кода — не ошибки сайта)
+    schema_types: set[str] = field(default_factory=set)  # типы schema.org из JSON-LD и itemtype
+    frames: list[str] = field(default_factory=list)  # src у <iframe>, как есть
 
 
 class _Parser(HTMLParser):
@@ -78,6 +80,7 @@ class _Parser(HTMLParser):
         self._in_title = False
         self._title: list[str] = []
         self._script: list[str] | None = None  # текст встроенного скрипта, пока он не закрыт
+        self._script_is_jsonld = False
         self._code_depth = 0
         self._visible: list[str] = []
         self._visible_chars = 0
@@ -90,6 +93,12 @@ class _Parser(HTMLParser):
                 self.page.scripts.append(attrs["src"].strip())
             else:
                 self._script = []
+                self._script_is_jsonld = attrs.get("type", "").strip().lower() == "application/ld+json"
+        if tag == "iframe" and attrs.get("src", "").strip():
+            self.page.frames.append(attrs["src"].strip())
+        if attrs.get("itemtype"):  # микроразметка: itemtype="https://schema.org/Product"
+            for item in attrs["itemtype"].split():
+                self.page.schema_types.add(item.rstrip("/").rsplit("/", 1)[-1])
         if attrs.get("id", "").strip().lower() in _JS_MOUNT_IDS:
             self.page.has_js_mount = True
         if tag == "body":  # </head> можно не писать — с <body> текст точно видимый
@@ -118,7 +127,10 @@ class _Parser(HTMLParser):
 
     def handle_endtag(self, tag):
         if tag == "script" and self._script is not None:
-            self.page.inline_scripts.append("".join(self._script))
+            text = "".join(self._script)
+            self.page.inline_scripts.append(text)
+            if self._script_is_jsonld:
+                self.page.schema_types.update(jsonld_types(text))
             self._script = None
         if tag == "title" and self._in_title:
             self._in_title = False
@@ -138,6 +150,27 @@ class _Parser(HTMLParser):
             if not self._code_depth and self._visible_chars < self.MAX_VISIBLE_CHARS:
                 self._visible.append(data)
                 self._visible_chars += len(data)
+
+
+def jsonld_types(text: str) -> set[str]:
+    """Все "@type" из блока JSON-LD, включая вложенные (@graph, offers…). Сломанный JSON — пусто."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return set()
+    found: set[str] = set()
+    stack = [data]
+    while stack and len(found) < 100:
+        item = stack.pop()
+        if isinstance(item, dict):
+            kind = item.get("@type")
+            for name in kind if isinstance(kind, list) else [kind]:
+                if isinstance(name, str):
+                    found.add(name.rsplit("/", 1)[-1])
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return found
 
 
 def parse_page(url: str, status: int, body: bytes) -> Page:
