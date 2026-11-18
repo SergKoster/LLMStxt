@@ -116,6 +116,19 @@ def test_service_file_signatures(check, real):
     assert not check(b"")
 
 
+# Старый вид phpinfo (PHP 5.x) — как на учебном сайте php.testsparker.com
+OLD_PHPINFO = (
+    b'<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN"><html><head><style>body{}</style>'
+    b'<title>phpinfo()</title></head><body><div class="center"><h1 class="p">PHP Version 5.2.6</h1>'
+)
+
+
+def test_old_phpinfo_page_is_recognized():
+    assert site_checks.is_phpinfo(OLD_PHPINFO)
+    # статья про функцию phpinfo() — без строки «PHP Version x.y» это не сама страница
+    assert not site_checks.is_phpinfo(b"<html><head><title>phpinfo()</title></head><body>About the function</body>")
+
+
 def test_sql_signature_inside_html_page_does_not_count():
     assert not site_checks.is_sql_dump(b"<html><body><pre>CREATE TABLE users</pre></body></html>")
 

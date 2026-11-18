@@ -602,11 +602,19 @@ def is_svn_db(body: bytes) -> bool:
 
 
 _PHPINFO_TITLE = re.compile(rb"<title>\s*PHP [\d.]+[^<]*phpinfo\(\)\s*</title>", re.IGNORECASE)
+_PHPINFO_OLD_TITLE = re.compile(rb"<title>\s*phpinfo\(\)\s*</title>", re.IGNORECASE)
+_PHP_VERSION_HEADING = re.compile(rb"PHP Version \d+\.\d+")
 
 
 def is_phpinfo(body: bytes) -> bool:
-    """Страница phpinfo(): у неё всегда заголовок «PHP 8.x.y - phpinfo()»."""
-    return bool(_PHPINFO_TITLE.search(body))
+    """Страница phpinfo().
+
+    Новые версии PHP пишут заголовок «PHP 8.x.y - phpinfo()», старые (5.x и раньше) — просто
+    «phpinfo()», а версию — строкой «PHP Version 5.2.6» на странице.
+    """
+    if _PHPINFO_TITLE.search(body):
+        return True
+    return bool(_PHPINFO_OLD_TITLE.search(body) and _PHP_VERSION_HEADING.search(body))
 
 
 def is_server_status(body: bytes) -> bool:
