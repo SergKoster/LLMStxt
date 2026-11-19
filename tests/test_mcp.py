@@ -115,7 +115,7 @@ def test_analysis_offers_mcp_with_form(network):
     offer = next(item for item in result["files"] if item["name"] == config.MCP_FILE)
     assert offer["about"] == config.FILE_ABOUT[config.MCP_FILE]
     assert offer["reason"] == mcp.NOT_NEEDED and not offer["recommended"]
-    assert [q["id"] for q in result["mcp"]["questions"]] == ["platform", "upload", "topics", "storage", "actions", "hidden", "ai"]
+    assert [q["id"] for q in result["mcp"]["questions"]] == ["ai", "platform", "upload", "topics", "storage", "actions", "hidden"]
     assert result["mcp"]["ai_text"] == mcp.ai_questions_text()
 
 

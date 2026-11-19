@@ -163,6 +163,7 @@ input::placeholder { color: var(--muted); }
 #mcp-form { display: flex; flex-direction: column; gap: 12px; padding-left: 22px; }
 #mcp-form[hidden], .question[hidden] { display: none; }
 .question { margin: 0; padding: 0; border: 0; }
+.question.missing { outline: 2px solid var(--error-text); outline-offset: 6px; border-radius: 4px; } /* не ответили (этап 10.7) */
 .question legend { padding: 0; margin-bottom: 4px; font-weight: 600; }
 .question .option { display: block; padding: 2px 0; }
 .question input { margin: 0 6px 0 0; accent-color: var(--accent); }

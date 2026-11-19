@@ -245,6 +245,60 @@ def test_looks_almost_empty(monkeypatch, entries, body, expected):
     assert bool(asked) == (entries <= 1)
 
 
+# --- Этап 10.6: чистка текста ---
+
+RUSSIAN_SITE = (
+    "# прИИск\n\n> Раскрываем потенциал\n\n" + generator.BOILERPLATE + "\n\n"
+    "## Home\n\n- [прИИск | Платформа](https://priisk.pro/): Раскрываем потенциал\n\n"
+    "## Other\n\n- [Контакты](https://priisk.pro/c): Как нас найти\n\n"
+    "## Optional\n\n- [Политика](https://priisk.pro/p)\n"
+)
+
+
+def test_boilerplate_goes_and_russian_sections_are_renamed():
+    text = generator.tidy_llms_text(RUSSIAN_SITE)
+    assert "llms-generator" not in text and "This file" not in text
+    assert "## Главная" in text and "## Другое" in text and "## Optional" in text
+    assert "## Home" not in text and "\n\n\n" not in text
+    assert text.startswith("# прИИск\n\n> Раскрываем потенциал\n\n## Главная\n")
+
+
+def test_english_site_keeps_section_names():
+    text = generator.tidy_llms_text("# Site\n\n## Home\n\n- [Main](https://a.com/): Hello\n")
+    assert "## Home" in text
+
+
+def test_photo_pages_and_repeated_descriptions_go():
+    text = (
+        "# Matt Mullenweg\n\n## Home\n\n- [Matt Mullenweg | Unlucky](https://ma.tt/): Matt Mullenweg\n\n"
+        "## 2026\n\n- [New TLDs | Matt Mullenweg](https://ma.tt/2026/11/new-tlds/): Matt Mullenweg\n"
+        "- [Who Wrote What | Matt Mullenweg](https://ma.tt/2026/11/who/): Matt Mullenweg\n"
+        "- [ISO-9001 | Matt Mullenweg](https://ma.tt/iso/): Про стандарт\n\n"
+        "## Bm Snaps\n\n- [MCM_2772 | Matt Mullenweg](https://ma.tt/bm/mcm_2772/): Matt Mullenweg\n"
+        "- [IMG_1234](https://ma.tt/bm/img_1234/)\n"
+    )
+    result = generator.tidy_llms_text(text)
+    assert "MCM_2772" not in result and "IMG_1234" not in result and "## Bm Snaps" not in result
+    assert "- [New TLDs | Matt Mullenweg](https://ma.tt/2026/11/new-tlds/)\n" in result
+    assert "ISO-9001" in result and ": Про стандарт" in result  # своё описание остаётся
+
+
+def test_photo_page_text_goes_from_full_file():
+    text = (
+        "# Site\n\n## Home\n\n- [Main](https://a.com/): Hi\n\nMain text.\n\n"
+        "- [DSC0001](https://a.com/photo/): Hi\n\nPhoto text.\n\n"
+        "- [About](https://a.com/about): Hi there\n\nAbout text.\n"
+    )
+    result = generator.tidy_llms_text(text)
+    assert "Photo text" not in result and "Main text." in result and "About text." in result
+
+
+def test_tidy_text_stays_standard():
+    from app import site_checks
+
+    assert site_checks.llms_txt_is_standard(generator.tidy_llms_text(RUSSIAN_SITE).encode())
+
+
 def test_generate_marks_almost_empty_and_fixes_title(tmp_path, monkeypatch):
     content = "# Lovable\n\n## Home\n\n- [Shop](https://example.com/)\n".encode()
     monkeypatch.setattr(subprocess, "run", fake_run(content=content))

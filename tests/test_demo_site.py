@@ -18,6 +18,7 @@ def demo(monkeypatch):
         # Обычно сервис на 127.0.0.1 не ходит (защита внутренней сети) — пускаем только здесь
         monkeypatch.setattr(socket, "getaddrinfo", REAL_GETADDRINFO)
         monkeypatch.setattr(validation, "is_public_ip", lambda address: True)
+        monkeypatch.setattr(validation, "check_not_local", lambda raw, host: None)
         monkeypatch.setattr(probe, "is_public_ip", lambda address: True)
         monkeypatch.setattr(config, "ALLOWED_PORTS", (80, 443, port))
         yield url

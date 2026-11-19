@@ -3,6 +3,18 @@ const ARCHIVE_NAME = "llms.zip";
 const MCP_FILE = "MCP-сервер"; // всегда архивом: к mcp.php нужна инструкция
 const COPIED_MS = 2000;
 const AI_COPY_LABEL = "Скопировать для нейросети"; // кнопка у совета (этап 9.4)
+const STATE_KEY = "llms-state"; // состояние страницы до закрытия вкладки (этап 10.1)
+
+// Решения владельца 2026-11-19 (этап 10). Тексты про локальные адреса — те же, что в
+// validation.py, менять вместе.
+const LOCAL_COMPUTER =
+  "Это адрес сайта на вашем компьютере — из интернета его не видно. Сначала опубликуйте сайт, потом введите его адрес.";
+const LOCAL_NETWORK =
+  "Это адрес внутри вашей домашней или рабочей сети — из интернета его не видно. Введите адрес опубликованного сайта.";
+const LOCAL_FILE =
+  "Это путь к файлу на вашем компьютере. Сервис проверяет только опубликованные сайты — введите адрес сайта в интернете.";
+const MISSING_ANSWERS = "Ответьте на вопросы, отмеченные красным.";
+const STALE_NOTE = "Выбор изменился — сгенерируйте заново.";
 
 const $ = (id) => document.getElementById(id);
 
@@ -31,6 +43,7 @@ const generateError = $("generate-error");
 const doneBox = $("done");
 const doneText = $("done-text");
 const downloadLink = $("download");
+const staleNote = $("stale-note");
 const instructionNote = $("instruction-note");
 const sitemapNote = $("sitemap-note");
 const emptyNote = $("empty-note");
@@ -40,6 +53,9 @@ let analysis = null; // ответ POST /analyze для текущего адр�
 let fileRows = []; // {box, status} для каждого файла
 let chosen = []; // файлы, выбранные для текущей генерации
 let fileUrl = null;
+let mcpQuestions = []; // вопросы анкеты MCP из ответа анализа
+let currentTask = null; // номер идущей или готовой генерации
+let generatedSelection = null; // выбор (файлы и анкета), с которым запущена генерация
 
 function setError(box, text) {
   box.hidden = !text;
@@ -53,16 +69,66 @@ function element(tag, props = {}, children = []) {
   return node;
 }
 
+// Плавно показать блок, если он не на экране (этап 10.5).
+function reveal(node, block = "nearest") {
+  if (!node || node.hidden) return;
+  const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  node.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block });
+}
+
+// --- Состояние страницы в браузере (этап 10.1) ---
+// Хранилища может не быть (приватный режим, запрет сайтам) — тогда страница просто не восстановится.
+
+function saveState() {
+  if (!analysis) return;
+  const state = {
+    url: input.value,
+    analysis,
+    files: checkedFiles(),
+    mcp: mcpAnswers(),
+    task: currentTask,
+    chosen,
+    generatedSelection,
+  };
+  try {
+    sessionStorage.setItem(STATE_KEY, JSON.stringify(state));
+  } catch {
+    // не сохранилось — не страшно
+  }
+}
+
+function clearState() {
+  try {
+    sessionStorage.removeItem(STATE_KEY);
+  } catch {
+    // нечего чистить
+  }
+}
+
+function loadState() {
+  try {
+    return JSON.parse(sessionStorage.getItem(STATE_KEY) || "null");
+  } catch {
+    return null;
+  }
+}
+
 // --- Шаг 1: анализ ---
 
 function checkUrl(value) {
   if (!value) return "Введите адрес сайта.";
+  if (/^(?:file:|[a-z]:[\\/]|\\\\|\/)/i.test(value)) return LOCAL_FILE; // C:\…, \\сервер\…, /home/…, file://
   // Без схемы можно: сервер сам подставит https:// или http://
   const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(value);
   if (hasScheme && !/^https?:\/\//i.test(value)) return "Адрес должен начинаться с http:// или https://";
   try {
     const parsed = new URL(hasScheme ? value : `https://${value}`);
-    if (!parsed.hostname.includes(".")) return "Адрес записан с ошибкой.";
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost" || host.endsWith(".localhost") || /^127\./.test(host) || host === "0.0.0.0" || host === "[::1]") {
+      return LOCAL_COMPUTER;
+    }
+    if (/^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.)/.test(host)) return LOCAL_NETWORK;
+    if (!host.includes(".")) return "Адрес записан с ошибкой.";
     // Только обычные порты сайтов — как на сервере (validation.check_port)
     if (parsed.port && !["80", "443"].includes(parsed.port)) return "Укажите адрес сайта без номера порта (без «:8080» и т. п.).";
   } catch {
@@ -84,8 +150,11 @@ function setAnalyzing(busy) {
 
 function resetResult() {
   analysis = null;
+  currentTask = null;
+  generatedSelection = null;
   result.hidden = true;
   setGenerating("idle");
+  clearState();
 }
 
 analyzeForm.addEventListener("submit", async (event) => {
@@ -94,7 +163,10 @@ analyzeForm.addEventListener("submit", async (event) => {
   const problem = checkUrl(url);
   resetResult();
   setError(analyzeError, problem);
-  if (problem) return;
+  if (problem) {
+    reveal(analyzeError, "center");
+    return;
+  }
 
   setAnalyzing(true);
   try {
@@ -106,12 +178,16 @@ analyzeForm.addEventListener("submit", async (event) => {
     const data = await response.json();
     if (!response.ok || data.status !== "done") {
       setError(analyzeError, errorText(data));
+      reveal(analyzeError, "center");
       return;
     }
     analysis = data;
     showResult(data);
+    saveState();
+    reveal(result, "start");
   } catch {
     setError(analyzeError, "Не удалось связаться с сервисом. Проверьте интернет и попробуйте ещё раз.");
+    reveal(analyzeError, "center");
   } finally {
     setAnalyzing(false);
   }
@@ -200,6 +276,10 @@ function fileRow(file, index) {
   return element("li", {}, children);
 }
 
+function checkedFiles() {
+  return fileRows.filter((row) => row.box.checked).map((row) => row.box.value);
+}
+
 function showResult(data) {
   showReport(data.advice);
   fileRows = [];
@@ -268,9 +348,13 @@ function questionBlock(form, question) {
   return block;
 }
 
+function questionBlocks() {
+  return [...mcpForm.querySelectorAll(".question")];
+}
+
 function mcpAnswers() {
   const answers = {};
-  for (const block of mcpForm.querySelectorAll(".question")) {
+  for (const block of questionBlocks()) {
     if (block.hidden) continue;
     const id = block.dataset.id;
     const boxes = [...block.querySelectorAll(`input[name="mcp-${id}"]`)];
@@ -286,6 +370,21 @@ function mcpAnswers() {
   return answers;
 }
 
+// Ответы анкеты из сохранённого состояния (этап 10.1). Вопросы без сохранённого ответа не трогаем.
+function applyMcpAnswers(answers) {
+  for (const block of questionBlocks()) {
+    const id = block.dataset.id;
+    if (!(id in answers)) continue;
+    for (const box of block.querySelectorAll(`input[name="mcp-${id}"]`)) {
+      if (box.type === "radio") box.checked = answers[id] === box.value;
+      else box.checked = box.dataset.fixed === "1" || answers[id].includes(box.value);
+    }
+    const other = block.querySelector("textarea");
+    if (other) other.value = answers[`${id}_other`] || "";
+  }
+  updateShown(mcpQuestions);
+}
+
 // Вопрос с show_if виден, только если в другом вопросе отмечен один из нужных ответов.
 function updateShown(questions) {
   const answers = mcpAnswers();
@@ -299,10 +398,28 @@ function updateShown(questions) {
   }
 }
 
+// Неотвеченные видимые вопросы: с одним ответом — всегда, с галочками — если обязательные.
+// Отмечает их красной рамкой (этап 10.7) и возвращает список.
+function markMissing() {
+  const missing = [];
+  for (const question of mcpQuestions) {
+    const block = mcpForm.querySelector(`.question[data-id="${question.id}"]`);
+    const needed = !block.hidden && (question.type === "radio" || question.required === true);
+    const empty = needed && ![...block.querySelectorAll("input")].some((box) => box.checked);
+    block.classList.toggle("missing", empty);
+    if (empty) missing.push(block);
+  }
+  return missing;
+}
+
 function buildMcpForm(form) {
+  mcpQuestions = form.questions;
   // Одна кнопка на всю анкету: все вопросы с вариантами — текстом для своей нейросети
   mcpForm.replaceChildren(aiHint(form), ...form.questions.map((question) => questionBlock(form, question)));
-  mcpForm.onchange = () => updateShown(form.questions);
+  mcpForm.onchange = () => {
+    updateShown(form.questions);
+    if (mcpForm.querySelector(".missing")) markMissing(); // ответили — рамка уходит
+  };
   updateShown(form.questions);
 }
 
@@ -314,6 +431,28 @@ document.addEventListener("keydown", (event) => {
 });
 
 // --- Генерация ---
+
+// Что выбрано сейчас: файлы и, если выбран MCP, ответы анкеты.
+function selection() {
+  const files = checkedFiles();
+  return JSON.stringify({ files, mcp: files.includes(MCP_FILE) ? mcpAnswers() : null });
+}
+
+// Выбор поменяли после генерации — результат остаётся, но с припиской (решение владельца 4-B).
+function updateStale() {
+  const stale = !doneBox.hidden && generatedSelection !== null && selection() !== generatedSelection;
+  staleNote.hidden = !stale;
+  staleNote.textContent = stale ? STALE_NOTE : "";
+}
+
+generateForm.addEventListener("change", () => {
+  updateStale();
+  saveState();
+});
+generateForm.addEventListener("input", () => {
+  updateStale();
+  saveState();
+});
 
 // Подпись у каждого выбранного файла: «генерируется», «сгенерирован» или пусто.
 function setFileStatus(text) {
@@ -336,6 +475,8 @@ function setGenerating(state, text) {
   if (state === "loading") setFileStatus("генерируется");
   else if (state === "done") setFileStatus("сгенерирован");
   else setFileStatus("");
+  updateStale();
+  if (state === "error") reveal(generateError, "center");
 }
 
 // partialPages — сколько страниц в неполной карте сайта (заголовок X-Sitemap-Partial), иначе null;
@@ -356,9 +497,18 @@ function offerFile(blob, partialPages, almostEmpty) {
   sitemapNote.hidden = !partialPages;
   sitemapNote.textContent = partialPages ? analysis.sitemap_partial_note.replace("{pages}", partialPages) : "";
   setGenerating("done");
+  saveState();
+  reveal(doneBox, "center");
+}
+
+function failGeneration(text) {
+  currentTask = null;
+  setGenerating("error", text);
+  saveState();
 }
 
 async function poll(taskId) {
+  if (taskId !== currentTask) return; // начали новый анализ или генерацию — старую не ждём
   let response;
   try {
     response = await fetch(`/status/${taskId}`);
@@ -367,6 +517,7 @@ async function poll(taskId) {
     setTimeout(() => poll(taskId), POLL_INTERVAL_MS);
     return;
   }
+  if (taskId !== currentTask) return;
 
   const type = response.headers.get("content-type") || "";
   if (!type.includes("application/json")) {
@@ -374,7 +525,7 @@ async function poll(taskId) {
       const headers = response.headers;
       offerFile(await response.blob(), headers.get("x-sitemap-partial"), headers.get("x-almost-empty") === "1");
     } else {
-      setGenerating("error", errorText(null));
+      failGeneration(errorText(null));
     }
     return;
   }
@@ -383,20 +534,30 @@ async function poll(taskId) {
   if (data.status === "processing") {
     setTimeout(() => poll(taskId), POLL_INTERVAL_MS);
   } else {
-    setGenerating("error", errorText(data));
+    failGeneration(errorText(data));
   }
 }
 
 generateForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!analysis) return;
-  const files = fileRows.filter((row) => row.box.checked).map((row) => row.box.value);
+  const files = checkedFiles();
   if (!files.length) {
     setGenerating("error", "Выберите, что сгенерировать.");
     return;
   }
+  if (files.includes(MCP_FILE)) {
+    const missing = markMissing();
+    if (missing.length) {
+      setGenerating("error", MISSING_ANSWERS);
+      reveal(missing[0], "center");
+      return;
+    }
+  }
 
   chosen = files;
+  generatedSelection = selection();
+  currentTask = null;
   setGenerating("loading");
   try {
     const response = await fetch("/generate", {
@@ -412,11 +573,41 @@ generateForm.addEventListener("submit", async (event) => {
     });
     const data = await response.json();
     if (!response.ok || !data.task_id) {
-      setGenerating("error", errorText(data));
+      failGeneration(errorText(data));
       return;
     }
+    currentTask = data.task_id;
+    saveState();
     setTimeout(() => poll(data.task_id), POLL_INTERVAL_MS);
   } catch {
-    setGenerating("error", "Не удалось связаться с сервисом. Проверьте интернет и попробуйте ещё раз.");
+    failGeneration("Не удалось связаться с сервисом. Проверьте интернет и попробуйте ещё раз.");
   }
 });
+
+// --- Восстановление после перезагрузки (этап 10.1) ---
+
+function restore() {
+  const state = loadState();
+  if (!state || !state.analysis) return;
+  try {
+    input.value = state.url;
+    analysis = state.analysis;
+    showResult(analysis);
+    for (const row of fileRows) row.box.checked = state.files.includes(row.box.value);
+    mcpForm.hidden = !state.files.includes(MCP_FILE);
+    applyMcpAnswers(state.mcp || {});
+    if (state.task) {
+      chosen = state.chosen || [];
+      generatedSelection = state.generatedSelection;
+      currentTask = state.task;
+      setGenerating("loading");
+      poll(state.task); // идёт — ждём дальше; готова — сразу берём файл; удалена — покажем ошибку
+    }
+  } catch {
+    // сохранённое не подошло (например, от старой версии страницы) — начинаем с чистой страницы
+    clearState();
+    resetResult();
+  }
+}
+
+restore();

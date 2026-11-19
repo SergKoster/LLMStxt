@@ -67,6 +67,82 @@ def fix_platform_title(text: str) -> str:
     return "\n".join(lines)
 
 
+# --- Этап 10.6: чистка текста от llms-gen ---
+
+# Абзац, который llms-gen пишет в каждый файл. Необязателен по стандарту и неправда: файл сам
+# не обновляется (решение владельца 2026-11-19 — убрать).
+BOILERPLATE = (
+    "This file provides AI systems with a structured summary of this website. "
+    "It is maintained automatically by llms-generator."
+)
+# Общие разделы llms-gen на русских сайтах (решение владельца 2026-11-19). «Optional» — особый
+# раздел стандарта, его не трогаем; остальные названия взяты из адресов страниц.
+RUSSIAN_SECTIONS = {"Home": "Главная", "Other": "Другое"}
+_ENTRY = re.compile(r"^- \[(?P<title>.*?)\]\((?P<url>[^\s)]+)\)(?::\s*(?P<desc>.*))?$")
+# Название страницы — имя файла с камеры или телефона (IMG_1234, DSC0001, MCM_2772): так WordPress
+# называет страницы вложений. Через дефис не берём: «ISO-9001» — обычная страница.
+_PHOTO_NAME = re.compile(r"^[A-Za-z]{2,6}_?\d{4,}(?:[_-]\d+)*$")
+_TITLE_SPLIT = re.compile(r"\s+[|—–-]\s+")
+_CYRILLIC = re.compile(r"[а-яё]", re.IGNORECASE)
+
+
+def _is_photo_page(title: str) -> bool:
+    return bool(_PHOTO_NAME.match(_TITLE_SPLIT.split(title.strip(), 1)[0]))
+
+
+def tidy_llms_text(text: str) -> str:
+    """Убирает английский абзац llms-gen, страницы-фотографии и описания-повторы; на русских
+    сайтах переводит общие названия разделов.
+
+    Работает и для llms-full.txt: у пункта там под ним идёт текст страницы — он уходит вместе
+    с пунктом. Раздел, в котором не осталось пунктов, убирается.
+    """
+    lines = text.split("\n")
+    title = lines[0][2:].strip() if lines and lines[0].startswith("# ") else ""
+    entries = [m for m in (_ENTRY.match(line) for line in lines) if m]
+    titles = [m.group("title") for m in entries]
+    russian = sum(1 for t in titles + [title] if _CYRILLIC.search(t)) * 2 > len(titles) + 1
+    descs = [m.group("desc") for m in entries if m.group("desc")]
+    # Описание-повтор: совпадает с названием сайта или одно и то же у большинства страниц
+    repeated = {d for d in descs if len(entries) >= 3 and descs.count(d) * 2 >= len(entries)}
+    if title:
+        repeated.add(title)
+
+    result: list[str] = []
+    skipping = False  # пропускаем пункт-фотографию и текст под ним (llms-full.txt)
+    for line in lines:
+        if line.strip() == BOILERPLATE:
+            if result and result[-1] == "":
+                result.pop()  # вместе с пустой строкой перед абзацем
+            continue
+        entry = _ENTRY.match(line)
+        if line.startswith("#"):
+            skipping = False
+            if russian and line.startswith("## ") and line[3:].strip() in RUSSIAN_SECTIONS:
+                line = "## " + RUSSIAN_SECTIONS[line[3:].strip()]
+        elif entry:
+            skipping = _is_photo_page(entry.group("title"))
+            if skipping:
+                continue
+            if entry.group("desc") in repeated:
+                line = f"- [{entry.group('title')}]({entry.group('url')})"
+        elif skipping:
+            continue
+        result.append(line)
+
+    # Разделы без пунктов (все пункты были фотографиями) — убрать
+    cleaned: list[str] = []
+    for index, line in enumerate(result):
+        if line.startswith("## "):
+            rest = result[index + 1:]
+            following = next((item for item in rest if item.startswith("## ") or _ENTRY.match(item)), "")
+            if not _ENTRY.match(following):
+                continue
+        cleaned.append(line)
+    text = "\n".join(cleaned)
+    return re.sub(r"\n{3,}", "\n\n", text)
+
+
 def count_entries(text: str) -> int:
     """Сколько страниц-пунктов в llms.txt."""
     return sum(1 for line in text.splitlines() if _ENTRY_URL.match(line))
@@ -279,7 +355,7 @@ def generate(
         raise GenerationError("Не удалось сгенерировать файл для этого сайта.")
 
     for path in produced.values():
-        text = fix_platform_title(fix_broken_entries(path.read_text(encoding="utf-8")))
+        text = tidy_llms_text(fix_platform_title(fix_broken_entries(path.read_text(encoding="utf-8"))))
         path.write_text(text, encoding="utf-8", newline="\n")
     produced.site_url = url
     produced.almost_empty = looks_almost_empty(produced[config.LLMS_FILE].read_text(encoding="utf-8"), url)

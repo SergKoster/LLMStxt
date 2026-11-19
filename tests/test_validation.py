@@ -1,6 +1,15 @@
 import pytest
 
-from app.validation import UrlError, scheme_given, validate_url
+from app.validation import (
+    FOREIGN_PLATFORM,
+    GITHUB_PAGES_HINT,
+    LOCAL_COMPUTER,
+    LOCAL_FILE,
+    LOCAL_NETWORK,
+    UrlError,
+    scheme_given,
+    validate_url,
+)
 
 
 def test_good_url_is_returned_trimmed():
@@ -20,7 +29,7 @@ def test_url_without_scheme_gets_https():
 
 
 def test_internal_address_without_scheme_is_blocked():
-    with pytest.raises(UrlError, match="недоступен"):
+    with pytest.raises(UrlError, match="на вашем компьютере"):
         validate_url("localhost")
 
 
@@ -35,10 +44,43 @@ def test_unknown_site_gives_clear_message():
         validate_url("https://no-such-site.example")
 
 
-@pytest.mark.parametrize("url", ["http://localhost", "http://intranet.test/admin"])
-def test_internal_addresses_are_blocked(url):
-    with pytest.raises(UrlError, match="недоступен"):
+# Тексты — решение владельца 2026-11-19 (этап 10.2): человек должен понять, что сайт надо опубликовать
+@pytest.mark.parametrize("url, text", [
+    ("http://localhost", LOCAL_COMPUTER),
+    ("localhost:5173", LOCAL_COMPUTER),  # не «без номера порта»: дело не в порте
+    ("http://127.0.0.1:3000/", LOCAL_COMPUTER),
+    ("app.localhost", LOCAL_COMPUTER),
+    ("http://192.168.0.5", LOCAL_NETWORK),
+    ("10.0.0.7:8080", LOCAL_NETWORK),
+    ("http://intranet.test/admin", LOCAL_NETWORK),  # имя, которое ведёт во внутреннюю сеть
+    (r"C:\Users\me\site\index.html", LOCAL_FILE),
+    ("file:///C:/site/index.html", LOCAL_FILE),
+    ("/home/me/site/index.html", LOCAL_FILE),
+])
+def test_local_addresses_are_explained(url, text):
+    with pytest.raises(UrlError) as error:
         validate_url(url)
+    assert str(error.value) == text
+
+
+@pytest.mark.parametrize("url, where", [
+    ("https://github.com/user/my-site", "в GitHub"),
+    ("gist.github.com/user/1", "в GitHub"),
+    ("t.me/mychannel", "в Telegram"),
+    ("https://m.vk.com/club1", "во ВКонтакте"),
+    ("https://www.ozon.ru/seller/x", "на Ozon"),
+    ("https://docs.google.com/document/d/1", "в Google Документах"),
+])
+def test_foreign_platforms_are_refused(url, where):
+    with pytest.raises(UrlError) as error:
+        validate_url(url)
+    assert str(error.value).startswith(FOREIGN_PLATFORM.format(where=where))
+    assert (GITHUB_PAGES_HINT in str(error.value)) == ("github" in url)
+
+
+def test_github_pages_site_is_allowed(monkeypatch):
+    monkeypatch.setattr("socket.getaddrinfo", lambda *a, **k: [(2, 1, 6, "", ("185.199.108.153", 443))])
+    assert validate_url("user.github.io") == "https://user.github.io"
 
 
 def test_too_long_url():
@@ -46,7 +88,7 @@ def test_too_long_url():
         validate_url("https://example.com/" + "a" * 3000)
 
 
-@pytest.mark.parametrize("url", ["https://example.com:8080", "example.com:22", "http://localhost:8000"])
+@pytest.mark.parametrize("url", ["https://example.com:8080", "example.com:22"])
 def test_non_standard_port_is_refused(url):
     with pytest.raises(UrlError, match="порта"):
         validate_url(url)

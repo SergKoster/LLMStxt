@@ -17,6 +17,60 @@ class UrlError(ValueError):
 # Черновик текста агента, утверждает владелец (docs/TASKS.md, 6.1.4)
 PORT_NOT_ALLOWED = "Укажите адрес сайта без номера порта (без «:8080» и т. п.)."
 
+# Локальные адреса и чужие платформы (решение владельца 2026-11-19, этап 10.2–10.3).
+# Те же тексты — в app.js (checkUrl), менять вместе.
+LOCAL_COMPUTER = (
+    "Это адрес сайта на вашем компьютере — из интернета его не видно. Сначала опубликуйте сайт, "
+    "потом введите его адрес."
+)
+LOCAL_NETWORK = (
+    "Это адрес внутри вашей домашней или рабочей сети — из интернета его не видно. Введите адрес "
+    "опубликованного сайта."
+)
+LOCAL_FILE = (
+    "Это путь к файлу на вашем компьютере. Сервис проверяет только опубликованные сайты — введите "
+    "адрес сайта в интернете."
+)
+FOREIGN_PLATFORM = "Это ссылка на страницу {where}, а не адрес вашего сайта. Введите адрес самого сайта."
+GITHUB_PAGES_HINT = " Если сайт опубликован через GitHub Pages, его адрес вида имя.github.io."
+# Хост (и его поддомены) → где эта страница. *.github.io — настоящие сайты, их тут нет.
+FOREIGN_HOSTS = (
+    ("github.com", "в GitHub"), ("gitlab.com", "в GitLab"), ("t.me", "в Telegram"),
+    ("vk.com", "во ВКонтакте"), ("ok.ru", "в Одноклассниках"), ("instagram.com", "в Instagram"),
+    ("facebook.com", "в Facebook"), ("youtube.com", "на YouTube"), ("wildberries.ru", "на Wildberries"),
+    ("ozon.ru", "на Ozon"), ("avito.ru", "на Авито"), ("docs.google.com", "в Google Документах"),
+    ("drive.google.com", "на Google Диске"), ("disk.yandex.ru", "на Яндекс Диске"),
+)
+_FILE_PATH = re.compile(r"^(?:file:|[a-z]:[\\/]|\\\\|/)", re.IGNORECASE)  # C:\…, \\сервер\…, /home/…, file://
+
+
+def check_not_local(raw: str, host: str | None) -> None:
+    """Адрес не на компьютере пользователя и не в его сети — понятная ошибка вместо общей."""
+    if _FILE_PATH.match(raw):
+        raise UrlError(LOCAL_FILE)
+    if not host:
+        return
+    host = host.lower().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        raise UrlError(LOCAL_COMPUTER)
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if ip.is_loopback or ip.is_unspecified:
+        raise UrlError(LOCAL_COMPUTER)
+    if ip.is_private or ip.is_link_local:
+        raise UrlError(LOCAL_NETWORK)
+
+
+def check_not_foreign(host: str) -> None:
+    """Ссылка на страницу в чужом сервисе (GitHub, ВКонтакте…), а не адрес своего сайта."""
+    host = host.lower().rstrip(".")
+    for suffix, where in FOREIGN_HOSTS:
+        if host == suffix or host.endswith("." + suffix):
+            text = FOREIGN_PLATFORM.format(where=where)
+            raise UrlError(text + GITHUB_PAGES_HINT if suffix == "github.com" else text)
+
 
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")  # IPv6-запись IPv4-адреса для шлюза NAT64
 _IPV4_COMPATIBLE = ipaddress.ip_network("::/96")  # устаревшая запись «::1.2.3.4», сайтам не нужна
@@ -52,8 +106,13 @@ def check_public_host(host: str, port: int | None) -> None:
         infos = socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)
     except (socket.gaierror, UnicodeError):
         raise UrlError("Сайт не найден. Проверьте, нет ли опечатки в адресе.") from None
-    if not infos or not all(is_public_ip(info[4][0]) for info in infos):
+    if not infos:
         raise UrlError("Этот адрес недоступен для генерации.")
+    addresses = [info[4][0] for info in infos]
+    if not all(is_public_ip(address) for address in addresses):
+        # Имя ведёт на компьютер или во внутреннюю сеть (этап 10.2: понятный текст вместо общего)
+        loopback = any(ipaddress.ip_address(a.split("%", 1)[0]).is_loopback for a in addresses)
+        raise UrlError(LOCAL_COMPUTER if loopback else LOCAL_NETWORK)
 
 
 def scheme_given(raw: str) -> bool:
@@ -70,6 +129,7 @@ def validate_url(raw: str) -> str:
     url = (raw or "").strip()
     if not url:
         raise UrlError("Введите адрес сайта.")
+    check_not_local(url, None)  # путь к файлу — до того, как к нему припишут https://
     if not scheme_given(url):
         url = f"https://{url}"
     if len(url) > config.MAX_URL_LENGTH:
@@ -86,6 +146,8 @@ def validate_url(raw: str) -> str:
     if not host or any(ch.isspace() for ch in url):
         raise UrlError("Адрес записан с ошибкой.")
 
+    check_not_local(url, host)  # раньше проверки порта: localhost:5173 — не про порт
+    check_not_foreign(host)
     check_port(port)
     # Не даём ходить через сервис во внутреннюю сеть сервера.
     check_public_host(host, port)
