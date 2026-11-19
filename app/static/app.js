@@ -2,6 +2,7 @@ const POLL_INTERVAL_MS = 3000;
 const ARCHIVE_NAME = "llms.zip";
 const MCP_FILE = "MCP-сервер"; // всегда архивом: к mcp.php нужна инструкция
 const COPIED_MS = 2000;
+const AI_COPY_LABEL = "Скопировать для нейросети"; // кнопка у совета (этап 9.4)
 
 const $ = (id) => document.getElementById(id);
 
@@ -32,6 +33,7 @@ const doneText = $("done-text");
 const downloadLink = $("download");
 const instructionNote = $("instruction-note");
 const sitemapNote = $("sitemap-note");
+const emptyNote = $("empty-note");
 const mcpForm = $("mcp-form");
 
 let analysis = null; // ответ POST /analyze для текущего адреса
@@ -134,6 +136,7 @@ function adviceItem(item, index) {
   const panel = element("div", { id: panelId, className: "advice-details" });
   for (const line of item.details) panel.append(element("p", { textContent: line }));
   if (item.code) panel.append(element("code", { textContent: item.code }));
+  if (item.ai_prompt) panel.append(element("p", {}, [copyButton(AI_COPY_LABEL, item.ai_prompt)]));
   setExpanded(button, panel, false);
   button.addEventListener("click", () => setExpanded(button, panel, panel.hidden));
   return element("li", {}, [button, panel]);
@@ -227,15 +230,20 @@ function copyText(text) {
   return copyBySelection(text);
 }
 
-function aiHint(form) {
-  const button = element("button", { type: "button", className: "copy", textContent: form.copy_button });
+// Кнопка, которая копирует text и на пару секунд пишет «Скопировано».
+function copyButton(label, text) {
+  const button = element("button", { type: "button", className: "copy", textContent: label });
   button.addEventListener("click", () => {
-    copyText(form.ai_text).then(() => {
+    copyText(text).then(() => {
       button.textContent = "Скопировано";
-      setTimeout(() => (button.textContent = form.copy_button), COPIED_MS);
+      setTimeout(() => (button.textContent = label), COPIED_MS);
     }, () => {});
   });
-  return element("p", { className: "ai-note" }, [`${form.ai_note} `, button]);
+  return button;
+}
+
+function aiHint(form) {
+  return element("p", { className: "ai-note" }, [`${form.ai_note} `, copyButton(form.copy_button, form.ai_text)]);
 }
 
 function questionBlock(form, question) {
@@ -330,16 +338,21 @@ function setGenerating(state, text) {
   else setFileStatus("");
 }
 
-// partialPages — сколько страниц в неполной карте сайта (заголовок X-Sitemap-Partial), иначе null
-function offerFile(blob, partialPages) {
+// partialPages — сколько страниц в неполной карте сайта (заголовок X-Sitemap-Partial), иначе null;
+// almostEmpty — файлы почти пустые, текст сайта рисуют скрипты (заголовок X-Almost-Empty)
+function offerFile(blob, partialPages, almostEmpty) {
   const isArchive = chosen.length > 1 || chosen.includes(MCP_FILE);
   if (fileUrl) URL.revokeObjectURL(fileUrl);
   fileUrl = URL.createObjectURL(blob);
   downloadLink.href = fileUrl;
   downloadLink.download = isArchive ? ARCHIVE_NAME : chosen[0];
   doneText.textContent = isArchive ? "Ваш архив готов" : "Ваш файл готов";
-  instructionNote.hidden = !isArchive;
-  instructionNote.textContent = isArchive ? `Инструкция — в файле ${analysis.instruction} внутри архива.` : "";
+  // Один файл — короткая инструкция прямо здесь (решение владельца 2026-11-19, этап 9.3.5)
+  const single = isArchive ? null : analysis.files.find((file) => file.name === chosen[0]);
+  instructionNote.textContent = isArchive ? `Инструкция — в файле ${analysis.instruction} внутри архива.` : single?.howto || "";
+  instructionNote.hidden = !instructionNote.textContent;
+  emptyNote.hidden = !almostEmpty;
+  emptyNote.textContent = almostEmpty ? analysis.almost_empty_note : "";
   sitemapNote.hidden = !partialPages;
   sitemapNote.textContent = partialPages ? analysis.sitemap_partial_note.replace("{pages}", partialPages) : "";
   setGenerating("done");
@@ -357,8 +370,12 @@ async function poll(taskId) {
 
   const type = response.headers.get("content-type") || "";
   if (!type.includes("application/json")) {
-    if (response.ok) offerFile(await response.blob(), response.headers.get("x-sitemap-partial"));
-    else setGenerating("error", errorText(null));
+    if (response.ok) {
+      const headers = response.headers;
+      offerFile(await response.blob(), headers.get("x-sitemap-partial"), headers.get("x-almost-empty") === "1");
+    } else {
+      setGenerating("error", errorText(null));
+    }
     return;
   }
 
@@ -386,7 +403,12 @@ generateForm.addEventListener("submit", async (event) => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       // адрес уже со схемой, которую выбрал анализ
-      body: JSON.stringify({ url: analysis.url, files, ...(files.includes(MCP_FILE) ? { mcp: mcpAnswers() } : {}) }),
+      body: JSON.stringify({
+        url: analysis.url,
+        files,
+        platform: analysis.platform, // от неё зависит инструкция в архиве (этап 9.3)
+        ...(files.includes(MCP_FILE) ? { mcp: mcpAnswers() } : {}),
+      }),
     });
     const data = await response.json();
     if (!response.ok || !data.task_id) {

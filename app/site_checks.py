@@ -44,6 +44,10 @@ class Advice:
     details: list[str]
     code: str = ""  # готовая строка для вставки, если есть
     group: str = IMPORTANT
+    # Что попросить у нейросети, если у совета есть особая просьба (этап 9.4); иначе — общая
+    # «найди причину и исправь». Само поле в ответ не уходит: из него собирается ai_prompt.
+    ai_task: str = ""
+    ai_prompt: str = ""  # готовый текст для нейросети пользователя; пусто — кнопки нет
 
 
 @dataclass
@@ -211,7 +215,11 @@ def looks_empty(body: bytes) -> bool:
 
     Общее правило для анализа (совет «пустая без скриптов») и для probe (ошибка NO_TEXT).
     """
-    page = parse_page("", 200, body)
+    return page_looks_empty(parse_page("", 200, body))
+
+
+def page_looks_empty(page: "Page") -> bool:
+    """То же, что looks_empty, для уже разобранной страницы."""
     return page.text_chars == 0 or (page.text_chars < EMPTY_TEXT_CHARS and page.has_js_mount)
 
 
@@ -390,7 +398,8 @@ def check_noindex(main: Page, headers: dict[str, str]) -> Advice | None:
     if _forbids_index(headers.get("x-robots-tag", "")):
         details.append(
             "Сервер отдаёт заголовок X-Robots-Tag: noindex — он запрещает показывать сайт в поиске. "
-            "Уберите его в настройках хостинга или попросите разработчика."
+            "Уберите его в настройках хостинга или попросите разработчика либо нейросеть, с которой "
+            "делаете сайт."
         )
     if not details:
         return None
@@ -436,13 +445,23 @@ def check_empty_without_js(main_body: bytes) -> Advice | None:
     if not looks_empty(main_body):
         return None
     return Advice(
-        "Без скриптов на главной странице почти нет текста",
+        "ИИ-ассистенты не видят текст сайта",
         [
-            "Текст сайта появляется только после работы скриптов в браузере. Поисковики видят его "
-            "не всегда, а большинство ИИ-ассистентов не видят совсем. Попросите разработчика включить "
-            "серверную или предварительную отрисовку страниц (SSR или pre-rendering)."
+            "Текст сайта появляется только после работы скриптов в браузере. Большинство ИИ-ассистентов "
+            "и часть поисковиков читают сайт без скриптов — для них страница почти пустая. Поэтому и "
+            "файлы llms.txt, llms-full.txt и карта сайта получатся почти пустыми.",
+            "Что сделать: включите предварительную отрисовку страниц (pre-rendering или SSR), чтобы "
+            "текст был в коде страницы сразу. Если делаете сайт с нейросетью — попросите её об этом, "
+            "если сайт делал разработчик — его.",
         ],
-        group=POSSIBLE,  # так устроены сайты на React/Vue — это выбор, а не поломка
+        # Важное (решение владельца 2026-11-19, этап 9): проверка надёжная, а ИИ-ассистенты такой
+        # сайт не видят вовсе
+        ai_task=(
+            "Без JavaScript на страницах моего сайта почти нет текста. Включи предварительную отрисовку "
+            "страниц (pre-rendering или SSR — что проще для моего проекта), чтобы в HTML каждой страницы "
+            "сразу были её текст, заголовок и описание, а ссылки между страницами были обычными "
+            "тегами <a href>. Внешний вид и работу сайта не меняй."
+        ),
     )
 
 
@@ -517,9 +536,15 @@ def check_not_found(status_of_missing_page: int | None) -> Advice | None:
         [
             "Мы открыли адрес, которого на сайте нет, и сайт ответил как обычной страницей. "
             "Поисковики могут принять такие адреса за настоящие страницы. Настройте ответ 404 "
-            "для несуществующих страниц в панели хостинга или попросите разработчика."
+            "для несуществующих страниц в панели хостинга или попросите разработчика либо нейросеть, "
+            "с которой делаете сайт."
         ],
         group=POSSIBLE,  # так нарочно настраивают одностраничные приложения на JS
+        ai_task=(
+            "Сделай так, чтобы адреса, которых на сайте нет, отвечали кодом 404, а не главной страницей. "
+            "Если сайт — одностраничное приложение, настрой хостинг (например, файл _redirects, "
+            "vercel.json или netlify.toml) так, чтобы настоящие страницы открывались как раньше."
+        ),
     )
 
 
@@ -606,7 +631,14 @@ def check_secret_keys(findings: list[tuple[KeyKind, str]]) -> Advice | None:
         "только на сервере, а не в коде страницы. Если сайт сделан через конструктор или ИИ, "
         "попросите его «перенести ключ на сервер»."
     )
-    return Advice("Секретный ключ виден в коде сайта", details)
+    return Advice(
+        "Секретный ключ виден в коде сайта",
+        details,
+        ai_task=(
+            "Перенеси этот ключ из кода страницы на сервер (в серверную функцию), чтобы браузер его не "
+            "видел. Сам ключ я отзову и выпущу новый — скажи, куда потом вписать новый ключ."
+        ),
+    )
 
 
 _ENV_LINE = re.compile(r"^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=", re.MULTILINE)
@@ -761,8 +793,8 @@ def check_php_errors(pages: list[Page]) -> Advice | None:
             f"На странице {page.url} посетители видят сообщение об ошибке PHP. Это выглядит как "
             "поломка, а по тексту ошибки можно узнать, как устроен сервер.",
             "Что сделать: отключите показ ошибок посетителям — в панели хостинга или в настройках PHP "
-            "(параметр display_errors = Off) — и исправьте саму ошибку. Если сайт делал разработчик, "
-            "сообщите ему, на какой странице ошибка.",
+            "(параметр display_errors = Off) — и исправьте саму ошибку. Если сайт делал разработчик или "
+            "нейросеть, сообщите, на какой странице ошибка.",
         ],
     )
 
@@ -814,7 +846,8 @@ def check_php_version(headers: dict[str, str], today, eol: dict, distro_support:
             f"Сайт работает на PHP {full}. Эта версия больше не получает исправлений уязвимостей: "
             "если в ней найдут дыру, её уже никто не закроет.",
             f"Что сделать: в панели хостинга переключите PHP на версию {recommended} или новее. Сначала "
-            "проверьте сайт на копии или спросите разработчика — старые сайты иногда ломаются на новой версии.",
+            "проверьте сайт на копии или спросите разработчика либо нейросеть — старые сайты иногда ломаются "
+            "на новой версии.",
         ],
     )
 
@@ -972,3 +1005,107 @@ def check_preview(main: Page, image_url: str | None, image_state: str) -> list[A
     if details:
         result.append(Advice("Превью ссылки может выглядеть не так, как задумано", details, group=POSSIBLE))
     return result
+
+
+# --- Этап 9: платформа сайта и промпт для нейросети ---
+
+# Виды платформ: от них зависит, куда положить файлы (docs/RESEARCH.md, раздел 7).
+TILDA = "tilda"
+WIX = "wix"
+CONSTRUCTOR = "constructor"  # другой конструктор: свой файл в корень обычно не положить
+WORDPRESS = "wordpress"
+CODE = "code"  # свой код: Lovable, Bolt, Vercel, Netlify, GitHub Pages, JS-приложение
+PLATFORM_KINDS = (TILDA, WIX, CONSTRUCTOR, WORDPRESS, CODE)
+CONSTRUCTOR_KINDS = (TILDA, WIX, CONSTRUCTOR)
+
+# Конструкторы: туда нельзя загрузить свою программу или файл. Признаки — адреса их серверов в
+# коде страницы или <meta name="generator">.
+_CONSTRUCTOR_MARKERS = (
+    ("Tilda", (b"tildacdn.", b"tilda.ws/")),
+    ("Wix", (b"static.wixstatic.com", b"static.parastorage.com")),
+    ("Webflow", (b"data-wf-site=",)),
+    ("Shopify", (b"cdn.shopify.com",)),
+    ("Squarespace", (b"static1.squarespace.com",)),
+)
+_GENERATOR_NAMES = ("Tilda", "Wix", "Webflow", "Squarespace", "Craftum", "Flexbe", "Nethouse", "uKit", "Taplink")
+_CONSTRUCTOR_HOSTS = (("taplink.cc", "Taplink"), ("taplink.ws", "Taplink"), ("tilda.ws", "Tilda"), ("wixsite.com", "Wix"))
+_GENERATOR = re.compile(rb'<meta[^>]+name=["\']generator["\'][^>]*content=["\']([^"\']+)', re.I)
+_GENERATOR_REVERSED = re.compile(rb'<meta[^>]+content=["\']([^"\']+)["\'][^>]*name=["\']generator["\']', re.I)
+
+# Хостинги сайтов на своём коде: по адресу и заголовкам ответа
+_CODE_HOSTS = (("lovable.app", "Lovable"), ("vercel.app", "Vercel"), ("netlify.app", "Netlify"), ("github.io", "GitHub Pages"))
+_CODE_HEADERS = (("x-vercel-id", "", "Vercel"), ("x-nf-request-id", "", "Netlify"), ("server", "github.com", "GitHub Pages"))
+_LOVABLE_MARKERS = (b"/lovable-customization.js", b"lovable-badge")
+
+
+@dataclass
+class Platform:
+    kind: str = ""  # одно из PLATFORM_KINDS или "" — не знаем
+    name: str = ""  # название для текста: «Tilda», «Lovable»…
+
+
+def _host_matches(host: str, suffix: str) -> bool:
+    return host == suffix or host.endswith("." + suffix)
+
+
+def constructor_name(main_url: str, body: bytes) -> str:
+    """Название конструктора, на котором сделан сайт, или ""."""
+    host = (urlparse(main_url).hostname or "").lower()
+    for suffix, name in _CONSTRUCTOR_HOSTS:
+        if _host_matches(host, suffix):
+            return name
+    head = body[:524288]
+    lower = head.lower()
+    for name, markers in _CONSTRUCTOR_MARKERS:
+        if any(marker in lower for marker in markers):
+            return name
+    for pattern in (_GENERATOR, _GENERATOR_REVERSED):
+        found = pattern.search(head)
+        if found:
+            generator = found.group(1).decode("utf-8", errors="ignore").lower()
+            for name in _GENERATOR_NAMES:
+                if name.lower() in generator:
+                    return name
+    return ""
+
+
+def detect_platform(main_url: str, body: bytes, headers: dict[str, str] | None = None) -> Platform:
+    """На чём сделан сайт — по адресу, коду главной и заголовкам ответа (имена в нижнем регистре)."""
+    if is_wordpress(body):
+        return Platform(WORDPRESS, "WordPress")
+    constructor = constructor_name(main_url, body)
+    if constructor:
+        kind = {"Tilda": TILDA, "Wix": WIX}.get(constructor, CONSTRUCTOR)
+        return Platform(kind, constructor)
+    host = (urlparse(main_url).hostname or "").lower()
+    for suffix, name in _CODE_HOSTS:
+        if _host_matches(host, suffix):
+            return Platform(CODE, name)
+    lower = body[:524288].lower()
+    if any(marker in lower for marker in _LOVABLE_MARKERS):
+        return Platform(CODE, "Lovable")
+    for header, value, name in _CODE_HEADERS:
+        given = (headers or {}).get(header, "").lower()
+        if given and (not value or given == value):
+            return Platform(CODE, name)
+    if looks_empty(body):
+        return Platform(CODE, "")  # JS-приложение: значит, сайт на своём коде
+    return Platform()
+
+
+AI_DEFAULT_TASK = (
+    "Найди причину в моём проекте и исправь её. Перед изменениями коротко скажи, что собираешься поменять."
+)
+
+
+def ai_prompt(advice: Advice, site_url: str) -> str:
+    """Текст для нейросети пользователя: что нашли на сайте и что сделать (этап 9.4)."""
+    parts = [f"Мой сайт: {site_url}", f"Сервис проверки сайта нашёл проблему: «{advice.title}».", *advice.details]
+    if advice.code:
+        parts.append(f"Нужный код:\n{advice.code}")
+    parts.append(advice.ai_task or AI_DEFAULT_TASK)
+    parts.append(
+        "Если для исправления нужно что-то сделать не в коде, а в панели хостинга или у регистратора "
+        "домена, — объясни по шагам, что и где нажать."
+    )
+    return "\n\n".join(parts)

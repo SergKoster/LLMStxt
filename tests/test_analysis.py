@@ -166,12 +166,16 @@ def test_problems_become_advice(network):
     assert [(item["group"], item["title"]) for item in advice] == [
         ("important", "Сайт не открывается по защищённому адресу https://"),
         ("important", "Часть страниц открывается с ошибкой"),
+        # «важное» с 2026-11-19 (этап 9.2): ИИ-ассистенты такой сайт не видят вовсе
+        ("important", "ИИ-ассистенты не видят текст сайта"),
         ("important", "Ссылка на сайт приходит без превью"),  # тегов превью на главной нет
         ("possible", "Главная страница скрыта от поиска"),
-        ("possible", "Без скриптов на главной странице почти нет текста"),
         ("possible", "Нет заголовка или описания для поиска"),
         ("possible", "Несуществующие страницы не отвечают ошибкой 404"),
     ]
+    # Сайт на своём коде: у каждого совета — промпт для нейросети с адресом сайта (этап 9.4)
+    assert all("http://example.com/" in item["ai_prompt"] for item in advice)
+    assert "ai_task" not in advice[0]
 
 
 def test_bad_certificate_on_https_version(network):

@@ -27,20 +27,6 @@ MAX_OTHER_LINES = 20
 
 # --- Признаки сайта ---
 
-# Конструкторы: туда нельзя загрузить свою программу. Признаки — адреса их серверов в коде
-# страницы или <meta name="generator">.
-_CONSTRUCTOR_MARKERS = (
-    ("Tilda", (b"tildacdn.", b"tilda.ws/")),
-    ("Wix", (b"static.wixstatic.com", b"static.parastorage.com")),
-    ("Webflow", (b"data-wf-site=",)),
-    ("Shopify", (b"cdn.shopify.com",)),
-    ("Squarespace", (b"static1.squarespace.com",)),
-)
-_GENERATOR_NAMES = ("Tilda", "Wix", "Webflow", "Squarespace", "Craftum", "Flexbe", "Nethouse", "uKit", "Taplink")
-_CONSTRUCTOR_HOSTS = (("taplink.cc", "Taplink"), ("taplink.ws", "Taplink"), ("tilda.ws", "Tilda"), ("wixsite.com", "Wix"))
-_GENERATOR = re.compile(rb'<meta[^>]+name=["\']generator["\'][^>]*content=["\']([^"\']+)', re.I)
-_GENERATOR_REVERSED = re.compile(rb'<meta[^>]+content=["\']([^"\']+)["\'][^>]*name=["\']generator["\']', re.I)
-
 _PRODUCT_TYPES = {"Product", "Offer", "AggregateOffer", "ProductGroup"}
 _ARTICLE_TYPES = {"Article", "BlogPosting", "NewsArticle", "Blog"}
 _SERVICE_TYPES = {"Service", "OfferCatalog"}
@@ -71,26 +57,7 @@ class Signals:
     contacts: bool = False
     faq: bool = False
     account: bool = False
-
-
-def _constructor(main_url: str, body: bytes) -> str:
-    host = (urlparse(main_url).hostname or "").lower()
-    for suffix, name in _CONSTRUCTOR_HOSTS:
-        if host == suffix or host.endswith("." + suffix):
-            return name
-    head = body[:524288]
-    lower = head.lower()
-    for name, markers in _CONSTRUCTOR_MARKERS:
-        if any(marker in lower for marker in markers):
-            return name
-    for pattern in (_GENERATOR, _GENERATOR_REVERSED):
-        found = pattern.search(head)
-        if found:
-            generator = found.group(1).decode("utf-8", errors="ignore").lower()
-            for name in _GENERATOR_NAMES:
-                if name.lower() in generator:
-                    return name
-    return ""
+    js_only: bool = False  # текст и ссылки рисуют скрипты: признаки выше мы не видим (этап 9.2)
 
 
 def _host(url: str) -> str:
@@ -117,9 +84,10 @@ def site_signals(pages: list[site_checks.Page], main_body: bytes) -> Signals:
     if site_checks.is_wordpress(main_body):
         signals.platform = "wordpress"
     else:
-        signals.constructor = _constructor(main.url, main_body)
+        signals.constructor = site_checks.constructor_name(main.url, main_body)
         if signals.constructor:
             signals.platform = "constructor"
+    signals.js_only = site_checks.page_looks_empty(main)
     # Папка плагина, а не слово: «WooCommerce» может встретиться просто в тексте новости
     signals.woocommerce = b"/plugins/woocommerce/" in main_body[:524288].lower()
 
@@ -157,12 +125,15 @@ def site_signals(pages: list[site_checks.Page], main_body: bytes) -> Signals:
 NOT_NEEDED = "Вашему сайту, скорее всего, не нужен: ассистенту нечего на нём искать — нет каталога, статей или записи."
 ON_CONSTRUCTOR = "Сайт сделан на {name}: туда нельзя загрузить свою программу, поэтому MCP-сервер поставить не получится."
 FOUND = "Нашли на сайте {what}: ассистентам будет что искать."
+JS_ONLY = "Не смогли разобрать сайт: текст рисуют скрипты."  # решение владельца 2026-11-19
 
 
 def offer(signals: Signals) -> tuple[bool, str]:
     """(рекомендуем ли, строка-причина)."""
     if signals.platform == "constructor":
         return False, ON_CONSTRUCTOR.format(name=signals.constructor)
+    if signals.js_only:
+        return False, JS_ONLY
     found = []
     if signals.products:
         found.append("каталог товаров")

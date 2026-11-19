@@ -19,6 +19,7 @@ llms/
 │   ├── cleanup.py       # удаление файлов старше 1 часа
 │   ├── limits.py        # лимит попыток в час: по IP и по проверяемому сайту
 │   ├── mcp.py           # этап 8: признаки «нужен ли MCP», анкета, сборка mcp.php, промпты
+│   ├── instructions.py  # этап 9: куда положить файл — под платформу сайта
 │   ├── mcp_templates/   # части mcp.php: header (настройки), wordpress / pages (данные), core (протокол)
 │   ├── sandbox/
 │   │   └── sitecustomize.py  # защита процесса llms-gen: только интернет, порты 80/443
@@ -54,7 +55,7 @@ llms/
 | Метод | Путь | Ответ |
 |---|---|---|
 | GET | `/` | страница |
-| POST | `/analyze` | `200 {status: "done", url, files, advice, instruction}` · `422 {status: "error", error}` · `429` занято или лимит |
+| POST | `/analyze` | `200 {status: "done", url, platform, files, advice, instruction}` · `422 {status: "error", error}` · `429` занято или лимит |
 | POST | `/generate` | `200 {task_id, status: "processing"}` · `422 {status: "error", error}` при плохом URL · `429` занято или лимит |
 | GET | `/status/{task_id}` | файл · `{status: "processing"}` · `{status: "error", error}` · `404` для неизвестного id |
 
@@ -271,6 +272,32 @@ llms/
   WordPress — `wordpress:php8.3-apache` + `mariadb:11`. Настоящий клиент — MCP Inspector
   (`npx @modelcontextprotocol/inspector --cli … --transport http`, нужен Node 22.19+ и без
   `HTTP(S)_PROXY`).
+
+## Этап 9 — сервис для новичков и вайбкодеров (2026-11-19)
+
+- **Платформа сайта** (`site_checks.detect_platform`, по главной из анализа): `wordpress`,
+  `tilda`, `wix`, `constructor` (другие конструкторы), `code` (Lovable, Vercel, Netlify,
+  GitHub Pages или главная, пустая без скриптов) или `""` — не знаем. Признаки конструкторов
+  переехали сюда из `mcp.py`, MCP пользуется ими же. `/analyze` отдаёт `platform: {kind, name}`,
+  страница возвращает её в `POST /generate` (`platform`, необязательное; непонятное значение —
+  «не знаем», а не ошибка).
+- **Инструкции** (`app/instructions.py`): `config.FILE_ABOUT` — только «что это за файл», куда
+  положить — по платформе (`howto`), фраза для нейросети — для `code` и «не знаем» (`ai_phrase`).
+  В ответе `/analyze` у каждого файла `about` (подсказка «?») и `howto` (текст под «Скачать», когда
+  выбран один файл). ИНСТРУКЦИЯ.txt собирает `tasks.instruction_text` с настоящими адресами
+  файлов (`https://сайт/llms.txt`) и одной фразой для нейросети на весь архив.
+- **Сайт на скриптах** (`site_checks.looks_empty` / `page_looks_empty`): совет «ИИ-ассистенты не
+  видят текст сайта» — в «важном»; `llms-full.txt` и `sitemap.xml` не рекомендуются, MCP — «Не
+  смогли разобрать сайт» (`mcp.Signals.js_only`).
+- **После генерации** (`generator.generate`): заголовок `# Lovable` (имя платформы из
+  `og:site_name`) меняется на название главной (`fix_platform_title`); `looks_almost_empty` —
+  в `llms.txt` не больше одной страницы и главная без скриптов пустая (один запрос к главной,
+  только в этом случае). Признак → заголовок ответа `X-Almost-Empty: 1` → на странице
+  предупреждение `config.ALMOST_EMPTY_NOTE` (приходит в `/analyze` как `almost_empty_note`).
+- **Промпты к советам**: у `site_checks.Advice` поля `ai_task` (особая просьба, в ответ не
+  уходит) и `ai_prompt` (готовый текст, `site_checks.ai_prompt`). Анализ заполняет `ai_prompt`,
+  кроме сайтов на конструкторах. На странице — кнопка «Скопировать для нейросети» в развороте
+  совета (`copyButton` в `app.js`, общая с анкетой MCP).
 
 ## Этап 3 — анализ сайта (2026-11-12)
 

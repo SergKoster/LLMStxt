@@ -248,3 +248,33 @@ https://www.hackernoon.com/26-million-domains-and-45000-exposed-phpinfo-later-th
 https://patchstack.com/articles/wordpress-sensitive-information-leakage ·
 https://pypi.org/project/fastapi-throttle/ ·
 https://middlebrick.pages.dev/security/rate-limiting-bypass/fastapi
+
+## 7. Куда положить файл на разных платформах (2026-11-19, этап 9.3.1)
+
+Чтобы файл открывался по адресу `сайт/llms.txt`, он должен лежать в корне сайта. Где это можно:
+
+| Платформа | `llms.txt`, `llms-full.txt` | `sitemap.xml` | Как узнаём платформу |
+|---|---|---|---|
+| Тильда | **Нельзя.** Справка Тильды: загрузить файл в корень сайта нельзя. Только экспорт сайта на свой хостинг | Тильда делает сама, свою не загрузить | `tildacdn.`, `tilda.ws` в коде; адрес `*.tilda.ws` |
+| Wix | **Своего не загрузить**, но Wix сам делает `llms.txt` (сайты с премиум-доменом) — его можно править в панели: «SEO» → «LLMs.txt». Обходной путь через Velo — для разработчиков | Wix делает сам | `static.wixstatic.com`, `static.parastorage.com`; `*.wixsite.com` |
+| Другие конструкторы (Webflow, Craftum, Flexbe, Taplink…) | Как правило, нельзя; у каждого по-своему — смотреть справку конструктора | Обычно делают сами | `<meta name="generator">` |
+| WordPress на обычном хостинге | Можно: файловый менеджер в панели хостинга или FTP, папка, где лежит WordPress (рядом с `wp-config.php`). Есть и плагины для `llms.txt` | WordPress 5.5+ сам делает `/wp-sitemap.xml`, SEO-плагины — `/sitemap_index.xml` | `wp-content`, `wp-includes` |
+| Lovable | Папка `public` проекта (так у Lovable в справке для `robots.txt` и `sitemap.xml`), потом опубликовать заново | Тоже `public` | `*.lovable.app`; файл `/lovable-customization.js`, значок `lovable-badge` |
+| Bolt, v0, Vite, Create React App, Next.js на Vercel / Netlify | Папка `public` проекта; после публикации файл открывается из корня | Тоже `public` | `*.vercel.app` (заголовок `x-vercel-id`), `*.netlify.app` (заголовок `x-nf-request-id`) |
+| GitHub Pages | Корень репозитория (или папка, из которой публикуется сайт); если сайт собирается Vite — `public` | Так же | `*.github.io`, заголовок `server: GitHub.com` |
+| Свой сервер, неизвестно | Корень сайта — папка, где лежит главная страница (`index.html` / `index.php`) | Так же | — |
+
+Выводы для сервиса:
+- На Тильде инструкция «положите в корень» невыполнима — честно сказать это и предложить экспорт
+  на свой хостинг. На Wix — сказать, что Wix делает `llms.txt` сам, и где его править.
+- Вайбкодеру на Lovable / Bolt / v0 / Vercel / Netlify проще всего дать фразу для нейросети:
+  «положи файлы в папку `public` и опубликуй сайт заново».
+- После публикации стоит открыть `сайт/llms.txt` и проверить, что открывается текст, а не
+  главная страница: у сайтов на скриптах неизвестный адрес часто отдаёт главную (наш совет
+  «Несуществующие страницы не отвечают ошибкой 404»).
+
+Источники: https://tilda.cc/ru/answers/a/domain-confirm/ ·
+https://tilda.cc/en/answers/a/robots-sitemap-feeds/ ·
+https://support.wix.com/en/article/understanding-your-sites-llms-txt-file ·
+https://forum.wixstudio.com/t/how-to-add-a-llms-txt-to-my-wix-website/71520 ·
+https://lovable.dev/faq/seo/robots-txt-implementation · https://lovable.dev/faq/seo

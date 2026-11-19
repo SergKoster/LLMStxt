@@ -9,9 +9,11 @@ import uuid
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urljoin
 
-from app import config, mcp
+from app import config, instructions, mcp
 from app.generator import GenerationError, Produced, generate
+from app.site_checks import Platform
 
 log = logging.getLogger("llms.tasks")
 
@@ -25,6 +27,7 @@ class Task:
     status: str = PROCESSING
     error: str = ""
     sitemap_partial: int | None = None  # карта сайта неполная: сколько в ней страниц
+    almost_empty: bool = False  # файлы почти пустые: текст сайта рисуют скрипты (этап 9.2.5)
     owner: str = ""  # IP пользователя: одновременно у него может идти одна генерация
     created_at: float = field(default_factory=time.time)
 
@@ -70,22 +73,32 @@ class McpOrder:
 
 
 def instruction_text(
-    files: list[str], sitemap_partial: int | None = None, mcp_section: str | None = None
+    files: list[str],
+    sitemap_partial: int | None = None,
+    mcp_section: str | None = None,
+    platform: Platform | None = None,
+    root: str = "",
 ) -> str:
-    """Файл-инструкция для архива: что за файлы внутри и что с ними делать.
+    """Файл-инструкция для архива: что за файлы внутри и куда их положить на этой платформе.
 
     Переносы строк CRLF — чтобы старый Блокнот Windows не склеил текст в одну строку.
-    mcp_section — готовый раздел про MCP-сервер (mcp.instruction_text).
+    mcp_section — готовый раздел про MCP-сервер (mcp.instruction_text). root — корень сайта
+    («https://mysite.ru/»): в инструкции — настоящие адреса файлов на сайте.
     """
+    platform = platform or Platform()
+    root = root or "ваш-сайт/"
     parts = []
     for name in files:
         if name == config.MCP_FILE:
             parts.append(mcp_section or "")
             continue
-        about = config.FILE_ABOUT[name]
+        about = instructions.about(name, platform, root)
         if name == config.SITEMAP_FILE and sitemap_partial:
             about += " " + config.SITEMAP_PARTIAL_NOTE.format(pages=sitemap_partial)
         parts.append(f"{name}\r\n{about}")
+    phrase = instructions.ai_phrase(files, platform, root)
+    if phrase:
+        parts.append(phrase)
     return "\r\n\r\n".join(parts) + "\r\n"
 
 
@@ -96,6 +109,8 @@ def _pack(
     sitemap_partial: int | None = None,
     mcp_files: dict[str, str] | None = None,
     mcp_section: str | None = None,
+    platform: Platform | None = None,
+    root: str = "",
 ) -> None:
     """Один выбранный файл отдаём как есть, несколько — одним zip-архивом.
 
@@ -113,7 +128,7 @@ def _pack(
                     zf.writestr(mcp_name, text.encode("utf-8"))
             else:
                 zf.write(produced[name], arcname=name)
-        zf.writestr(config.INSTRUCTION_NAME, instruction_text(files, sitemap_partial, mcp_section))
+        zf.writestr(config.INSTRUCTION_NAME, instruction_text(files, sitemap_partial, mcp_section, platform, root))
     os.replace(part, archive)
 
 
@@ -161,21 +176,30 @@ def get_task(task_id: str) -> Task | None:
         return _tasks.get(task_id)
 
 
-def _finish(task_id: str, status: str, error: str = "", sitemap_partial: int | None = None) -> None:
+def _finish(
+    task_id: str, status: str, error: str = "", sitemap_partial: int | None = None, almost_empty: bool = False
+) -> None:
     with _lock:
         task = _tasks.get(task_id)
         if task:
             task.status = status
             task.error = error
             task.sitemap_partial = sitemap_partial
+            task.almost_empty = almost_empty
 
 
 def run_task(
-    task_id: str, url: str, files: list[str], guess_scheme: bool = False, mcp_order: McpOrder | None = None
+    task_id: str,
+    url: str,
+    files: list[str],
+    guess_scheme: bool = False,
+    mcp_order: McpOrder | None = None,
+    platform: Platform | None = None,
 ) -> None:
     """Фоновая функция: запускается через BackgroundTasks в отдельном потоке.
 
     Обход сайта (llms-gen) — только если выбран хотя бы один файл, которому он нужен.
+    platform — на чём сделан сайт (по анализу): от неё зависит инструкция в архиве.
     """
     work_dir = config.OUTPUT_DIR / f"{task_id}.work"
     with _slots:
@@ -189,14 +213,15 @@ def run_task(
                 produced = Produced()
             sitemap_partial = produced.sitemap_partial if want_sitemap else None
             extra, section = mcp_files(url, mcp_order) if mcp_order else ({}, None)
-            _pack(task_id, produced, files, sitemap_partial, extra, section)
+            root = urljoin(produced.site_url or url, "/")  # схему могла выбрать генерация
+            _pack(task_id, produced, files, sitemap_partial, extra, section, platform, root)
         except GenerationError as exc:
             _finish(task_id, ERROR, str(exc))
         except Exception:
             log.exception("Неожиданная ошибка в задаче %s", task_id)
             _finish(task_id, ERROR, "Внутренняя ошибка сервиса. Попробуйте ещё раз.")
         else:
-            _finish(task_id, DONE, sitemap_partial=sitemap_partial)
+            _finish(task_id, DONE, sitemap_partial=sitemap_partial, almost_empty=produced.almost_empty)
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 

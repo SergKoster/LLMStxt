@@ -6,6 +6,7 @@ import logging
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from urllib.parse import urlparse
 
@@ -14,7 +15,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import analysis, config, limits, mcp, tasks
+from app import analysis, config, limits, mcp, site_checks, tasks
 from app.cleanup import cleanup_loop
 from app.validation import UrlError, scheme_given, validate_url
 
@@ -22,6 +23,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 STATIC_DIR = Path(__file__).parent / "static"
 SITEMAP_PARTIAL_HEADER = "X-Sitemap-Partial"
+ALMOST_EMPTY_HEADER = "X-Almost-Empty"  # файлы почти пустые: текст сайта рисуют скрипты (этап 9.2.5)
+MAX_PLATFORM_NAME = 40
 _MEDIA_TYPES = {".zip": "application/zip", ".xml": "application/xml; charset=utf-8"}
 
 # Черновики текстов агента, утверждает владелец (docs/TASKS.md, 6.2.3, 6.3.2)
@@ -98,6 +101,20 @@ class GenerateRequest(BaseModel):
     url: str
     files: list[str] = [config.LLMS_FILE]  # что генерировать; по умолчанию — как в задании
     mcp: dict | None = None  # ответы анкеты MCP-сервера, если он выбран (этап 8)
+    # На чём сделан сайт — из ответа /analyze: {kind, name}. От неё зависит инструкция в архиве (этап 9.3)
+    platform: Any = None  # любой тип: непонятное значение — «не знаем», а не ошибка запроса
+
+
+def _platform(raw: Any) -> site_checks.Platform:
+    """Платформа из запроса. Непонятное значение — «не знаем»: это только текст инструкции."""
+    if not isinstance(raw, dict):
+        return site_checks.Platform()
+    kind, name = raw.get("kind"), raw.get("name")
+    if kind not in site_checks.PLATFORM_KINDS:
+        return site_checks.Platform()
+    if not isinstance(name, str) or len(name) > MAX_PLATFORM_NAME or not name.isprintable():
+        name = ""
+    return site_checks.Platform(kind, name)
 
 
 def _error(status_code: int, text: str) -> JSONResponse:
@@ -197,7 +214,9 @@ def start_generation(body: GenerateRequest, background: BackgroundTasks, request
         limits.give_back(limits.GENERATE, user, site)
         return _error(429, BUSY)
 
-    background.add_task(tasks.run_task, task_id, url, files, not scheme_given(body.url), mcp_order)
+    background.add_task(
+        tasks.run_task, task_id, url, files, not scheme_given(body.url), mcp_order, _platform(body.platform)
+    )
     return {"task_id": task_id, "status": tasks.PROCESSING}
 
 
@@ -223,5 +242,7 @@ def get_status(task_id: str):
         if task and task.sitemap_partial:
             # Карта сайта неполная — страница покажет пометку (сколько страниц вошло)
             headers[SITEMAP_PARTIAL_HEADER] = str(task.sitemap_partial)
+        if task and task.almost_empty:
+            headers[ALMOST_EMPTY_HEADER] = "1"  # страница покажет предупреждение
         return FileResponse(path, media_type=media_type, filename=download_name, headers=headers)
     return _error(404, "Задача не найдена или файл уже удалён. Сгенерируйте заново.")

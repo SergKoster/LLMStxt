@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from urllib.parse import urljoin, urlparse
 
-from app import config, mcp, probe, site_checks
+from app import config, instructions, mcp, probe, site_checks
 
 log = logging.getLogger("llms.analysis")
 
@@ -28,6 +28,9 @@ HAS_FULL = "У вас уже есть llms-full.txt. Новый можно сд�
 NO_SITEMAP = "На сайте нет sitemap.xml."
 NO_SITEMAP_ONE_PAGE = "На сайте нет sitemap.xml, но сайту из одной страницы карта почти ничего не даёт."
 HAS_SITEMAP = "У вас уже есть sitemap.xml. Новый можно сделать, если хотите."
+# Сайт, текст и ссылки которого рисуют скрипты (решение владельца 2026-11-19, этап 9.2)
+JS_FULL = "Текст сайта рисуют скрипты, поэтому файл получится почти пустым."
+JS_SITEMAP = "Ссылки на страницы рисуют скрипты, поэтому карта получится почти пустой."
 MAX_ROBOTS_SITEMAPS = 3  # сколько адресов из строк Sitemap: в robots.txt проверяем
 BAD_CERTIFICATE = (
     "У сайта неправильный сертификат https://, поэтому мы не можем безопасно его открыть. "
@@ -52,7 +55,8 @@ class FileOffer:
     name: str
     recommended: bool
     reason: str
-    about: str
+    about: str  # подсказка у галочки: что за файл и куда его положить на этой платформе
+    howto: str = ""  # инструкция под «Скачать», если выбран только этот файл (этап 9.3.5)
 
 
 def _fetch(url: str, max_bytes: int | None = None) -> probe.Response | Exception:
@@ -92,32 +96,42 @@ def offer_files(
     has_sitemap: bool = False,
     many_pages: bool = True,
     signals: mcp.Signals | None = None,
+    platform: site_checks.Platform | None = None,
+    root: str = "ваш-сайт/",
 ) -> list[FileOffer]:
     """Правила рекомендаций (ответы владельца 2–4 по этапу 3 и 1 по этапу 4, docs/TASKS.md).
 
     many_pages — с главной есть ссылки на другие страницы этого же сайта.
-    signals — признаки сайта для пункта «MCP-сервер» (этап 8).
+    signals — признаки сайта для пункта «MCP-сервер» (этап 8); signals.js_only — текст сайта
+    рисуют скрипты (этап 9.2). platform и root — для подсказки, куда положить файл (этап 9.3).
     """
+    signals = signals or mcp.Signals()
+    platform = platform or site_checks.Platform()
     if llms_txt is None:
         llms = FileOffer(config.LLMS_FILE, True, NO_LLMS, "")
     elif site_checks.llms_txt_is_standard(llms_txt):
         llms = FileOffer(config.LLMS_FILE, False, LLMS_STANDARD, "")
     else:
         llms = FileOffer(config.LLMS_FILE, True, LLMS_NOT_STANDARD, "")
-    if llms_full is None:
+    if llms_full is None and signals.js_only:
+        full = FileOffer(config.FULL_FILE, False, JS_FULL, "")
+    elif llms_full is None:
         full = FileOffer(config.FULL_FILE, True, NO_FULL, "")
     else:
         full = FileOffer(config.FULL_FILE, False, HAS_FULL, "")
     if has_sitemap:
         sitemap = FileOffer(config.SITEMAP_FILE, False, HAS_SITEMAP, "")
+    elif signals.js_only:
+        sitemap = FileOffer(config.SITEMAP_FILE, False, JS_SITEMAP, "")
     elif many_pages:
         sitemap = FileOffer(config.SITEMAP_FILE, True, NO_SITEMAP, "")
     else:
         sitemap = FileOffer(config.SITEMAP_FILE, False, NO_SITEMAP_ONE_PAGE, "")
-    recommended, reason = mcp.offer(signals or mcp.Signals())
+    recommended, reason = mcp.offer(signals)
     offers = [llms, full, sitemap, FileOffer(config.MCP_FILE, recommended, reason, "")]
     for offer in offers:
-        offer.about = config.FILE_ABOUT[offer.name]
+        offer.about = instructions.about(offer.name, platform, root)
+        offer.howto = instructions.note(offer.name, platform, root)
     return offers
 
 
@@ -220,6 +234,12 @@ def analyze(url: str, guess_scheme: bool = False) -> dict:
         _slots.release()
 
 
+def _advice_json(item: site_checks.Advice) -> dict:
+    data = asdict(item)
+    del data["ai_task"]  # служебное: уже вошло в ai_prompt
+    return data
+
+
 def _analyze(url: str, guess_scheme: bool) -> dict:
     url, main_answer = _open_main(url, guess_scheme)
     main_url = main_answer.url or url
@@ -308,17 +328,25 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
         *site_checks.check_preview(main, image_url, image.result() if image else site_checks.IMAGE_UNKNOWN),
     ]
     signals = mcp.site_signals([page for page in all_pages if page.status == 200] or [main], main_answer.body)
+    platform = site_checks.detect_platform(main_url, main_answer.body, main_answer.headers)
     files = offer_files(
         _site_file(llms_txt.result()), _site_file(llms_full.result()), has_sitemap, many_pages=bool(links),
-        signals=signals,
+        signals=signals, platform=platform, root=root,
     )
+    found = [item for item in advice if item]
+    for item in found:
+        # Промпт для нейросети — кроме конструкторов: там правят настройки, а не код (этап 9.4)
+        if platform.kind not in site_checks.CONSTRUCTOR_KINDS:
+            item.ai_prompt = site_checks.ai_prompt(item, main_url)
     return {
         "status": "done",
         "url": url,
+        "platform": asdict(platform),  # вернётся в POST /generate: от неё зависит инструкция в архиве
         "files": [asdict(offer) for offer in files],
         # сначала важное, потом возможное; внутри группы — порядок проверок
-        "advice": [asdict(item) for item in sorted(filter(None, advice), key=lambda a: a.group != site_checks.IMPORTANT)],
+        "advice": [_advice_json(item) for item in sorted(found, key=lambda a: a.group != site_checks.IMPORTANT)],
         "instruction": config.INSTRUCTION_NAME,  # имя инструкции в архиве — для подписи на странице
         "sitemap_partial_note": config.SITEMAP_PARTIAL_NOTE,  # пометка о неполной карте, {pages} — число страниц
+        "almost_empty_note": config.ALMOST_EMPTY_NOTE,  # пометка, если файлы получились почти пустыми
         "mcp": mcp.form(signals),  # анкета MCP-сервера с подставленными ответами
     }

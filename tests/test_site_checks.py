@@ -140,9 +140,10 @@ def test_each_check_has_its_group():
         site_checks.check_https("none"),
         site_checks.check_https("bad_certificate"),
         site_checks.check_broken_pages([page("https://example.com/a", status=404)]),
+        # «важное» с 2026-11-19 (решение владельца, этап 9.2)
+        site_checks.check_empty_without_js(b"<html><body><div id='root'></div><script></script></body></html>"),
     ]
     possible = [
-        site_checks.check_empty_without_js(b"<html><body><div id='root'></div><script></script></body></html>"),
         site_checks.check_titles([page(head="")]),
         site_checks.check_not_found(200),
     ]

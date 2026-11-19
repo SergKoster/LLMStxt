@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from xml.sax.saxutils import escape
 
-from app import config, probe
+from app import config, probe, site_checks
 
 log = logging.getLogger("llms.generator")
 
@@ -32,9 +32,59 @@ class Produced(dict):
 
     sitemap_partial — сколько страниц в карте сайта, если она неполная (обход упёрся в предел
     страниц). Карта полная или её не просили — None.
+    site_url — адрес, по которому обходили сайт (схему могла выбрать генерация).
+    almost_empty — файлы почти пустые: текст сайта рисуют скрипты (этап 9.2.5).
     """
 
     sitemap_partial: int | None = None
+    site_url: str = ""
+    almost_empty: bool = False
+
+
+# Имена платформ, которые llms-gen берёт в заголовок файла из og:site_name вместо названия сайта
+# (у Lovable в og:site_name всегда «Lovable»). Сравниваем заголовок целиком.
+PLATFORM_TITLES = {
+    "lovable", "tilda", "tilda publishing", "wix", "wix.com", "vercel", "netlify", "bolt", "bolt.new",
+    "v0", "webflow", "squarespace", "github", "github pages", "replit", "framer",
+}
+
+
+def fix_platform_title(text: str) -> str:
+    """Заголовок «# Lovable» → название главной страницы из первого пункта списка.
+
+    Название — текст ссылки первого пункта (llms-gen ставит главную первой).
+    """
+    lines = text.split("\n")
+    if not lines or not lines[0].startswith("# "):
+        return text
+    if lines[0][2:].strip().lower() not in PLATFORM_TITLES:
+        return text
+    for line in lines[1:]:
+        found = re.match(r"^- \[(.+?)\]\(", line)
+        if found and found.group(1).strip():
+            lines[0] = "# " + found.group(1).strip()
+            break
+    return "\n".join(lines)
+
+
+def count_entries(text: str) -> int:
+    """Сколько страниц-пунктов в llms.txt."""
+    return sum(1 for line in text.splitlines() if _ENTRY_URL.match(line))
+
+
+def looks_almost_empty(llms_txt: str, url: str) -> bool:
+    """Файлы почти пустые: в llms.txt не больше одной страницы, а главная без скриптов пустая.
+
+    Сайт из одной страницы с обычным текстом (priisk.pro) — не пустой: запрос к главной делаем,
+    только когда страниц меньше двух.
+    """
+    if count_entries(llms_txt) > 1:
+        return False
+    try:
+        main = probe.fetch(url)
+    except Exception:  # сайт не ответил — не гадаем
+        return False
+    return main.status == 200 and site_checks.looks_empty(main.body)
 
 
 def find_llms_gen() -> str:
@@ -229,7 +279,10 @@ def generate(
         raise GenerationError("Не удалось сгенерировать файл для этого сайта.")
 
     for path in produced.values():
-        path.write_text(fix_broken_entries(path.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")
+        text = fix_platform_title(fix_broken_entries(path.read_text(encoding="utf-8")))
+        path.write_text(text, encoding="utf-8", newline="\n")
+    produced.site_url = url
+    produced.almost_empty = looks_almost_empty(produced[config.LLMS_FILE].read_text(encoding="utf-8"), url)
     if sitemap:
         urls = sitemap_urls(produced[config.LLMS_FILE].read_text(encoding="utf-8"), url)
         produced[config.SITEMAP_FILE] = work_dir / config.SITEMAP_FILE

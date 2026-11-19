@@ -56,6 +56,16 @@ def no_network(monkeypatch):
     monkeypatch.setattr(generator, "read_crawl_delay", lambda url: 0.0)
     monkeypatch.setattr(probe, "diagnose", lambda url: None)
 
+    def no_fetch(url, *args, **kwargs):
+        raise probe.NoAnswer("в тестах сети нет")
+
+    monkeypatch.setattr(probe, "fetch", no_fetch)  # проверка «почти пусто» без сети — «не пусто»
+
+    def no_fetch(url, *args, **kwargs):
+        raise probe.NoAnswer("в тестах сети нет")
+
+    monkeypatch.setattr(probe, "fetch", no_fetch)  # проверка «почти пусто» без сети — «не пусто»
+
 
 def test_generate_no_pages_names_the_reason(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake_run(1, "ERROR: No pages found. Check the URL and try again.", None))
@@ -193,3 +203,54 @@ def test_generate_empty_file_is_an_error(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake_run(0, "", b""))
     with pytest.raises(GenerationError):
         generate("https://example.com", tmp_path / "work")
+
+
+# --- Этап 9.2: заголовок-платформа и почти пустые файлы ---
+
+
+def test_platform_name_in_title_is_replaced_by_main_page_title():
+    text = "# Lovable\n\n> Описание\n\n## Home\n\n- [Цветочная лавка](https://shop.lovable.app/): Букеты\n"
+    assert generator.fix_platform_title(text).startswith("# Цветочная лавка\n")
+
+
+@pytest.mark.parametrize("title", ["# прИИск", "# Lovable Fans Club"])
+def test_real_site_title_stays(title):
+    text = f"{title}\n\n## Home\n\n- [Другое](https://example.com/)\n"
+    assert generator.fix_platform_title(text) == text
+
+
+def page_answer(body):
+    return probe.Response(200, "text/html", body, {}, "https://example.com/")
+
+
+EMPTY_APP = b"<html><head><title>Shop</title></head><body><div id='root'></div><script src='/a.js'></script></body></html>"
+ONE_PAGER = ("<html><body>" + "Обычный текст страницы. " * 20 + "</body></html>").encode()
+
+
+@pytest.mark.parametrize("entries, body, expected", [
+    (1, EMPTY_APP, True),  # одна страница, текст рисуют скрипты
+    (1, ONE_PAGER, False),  # одностраничник с обычным текстом — не пустой
+    (3, EMPTY_APP, False),  # страниц несколько — главную не спрашиваем
+])
+def test_looks_almost_empty(monkeypatch, entries, body, expected):
+    asked = []
+
+    def fetch(url, *args, **kwargs):
+        asked.append(url)
+        return page_answer(body)
+
+    monkeypatch.setattr(probe, "fetch", fetch)
+    llms = "# Site\n\n## Home\n\n" + "".join(f"- [P{i}](https://example.com/{i})\n" for i in range(entries))
+    assert generator.looks_almost_empty(llms, "https://example.com/") is expected
+    assert bool(asked) == (entries <= 1)
+
+
+def test_generate_marks_almost_empty_and_fixes_title(tmp_path, monkeypatch):
+    content = "# Lovable\n\n## Home\n\n- [Shop](https://example.com/)\n".encode()
+    monkeypatch.setattr(subprocess, "run", fake_run(content=content))
+    monkeypatch.setattr(probe, "fetch", lambda url, *a, **k: page_answer(EMPTY_APP))
+    produced = generate("https://example.com/", tmp_path / "w", full=True)
+    assert produced.almost_empty and produced.site_url == "https://example.com/"
+    for path in produced.values():
+        assert path.read_text(encoding="utf-8").startswith("# Shop\n")
+
