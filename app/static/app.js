@@ -209,9 +209,9 @@ function showResult(data) {
 
 // --- Анкета MCP-сервера ---
 
-function copyText(text) {
-  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
-  // Страница по http: буфер обмена через выделение текста
+// Запасной способ: через выделение текста. Нужен на странице по http и когда браузер
+// не даёт доступ к буферу обмена.
+function copyBySelection(text) {
   const area = element("textarea", { value: text });
   document.body.append(area);
   area.select();
@@ -220,10 +220,17 @@ function copyText(text) {
   return ok ? Promise.resolve() : Promise.reject();
 }
 
-function aiHint(form, prompt) {
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(text).catch(() => copyBySelection(text));
+  }
+  return copyBySelection(text);
+}
+
+function aiHint(form) {
   const button = element("button", { type: "button", className: "copy", textContent: form.copy_button });
   button.addEventListener("click", () => {
-    copyText(prompt).then(() => {
+    copyText(form.ai_text).then(() => {
       button.textContent = "Скопировано";
       setTimeout(() => (button.textContent = form.copy_button), COPIED_MS);
     }, () => {});
@@ -248,7 +255,6 @@ function questionBlock(form, question) {
     children.push(element("label", { className: "option", textContent: question.other }));
     children.push(element("textarea", { name: `mcp-${question.id}-other`, rows: 3, maxLength: 500 }));
   }
-  if (question.ai_prompt) children.push(aiHint(form, question.ai_prompt));
   const block = element("fieldset", { className: "question" }, children);
   block.dataset.id = question.id;
   return block;
@@ -286,7 +292,8 @@ function updateShown(questions) {
 }
 
 function buildMcpForm(form) {
-  mcpForm.replaceChildren(...form.questions.map((question) => questionBlock(form, question)));
+  // Одна кнопка на всю анкету: все вопросы с вариантами — текстом для своей нейросети
+  mcpForm.replaceChildren(aiHint(form), ...form.questions.map((question) => questionBlock(form, question)));
   mcpForm.onchange = () => updateShown(form.questions);
   updateShown(form.questions);
 }

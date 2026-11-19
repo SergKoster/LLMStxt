@@ -116,6 +116,19 @@ def test_analysis_offers_mcp_with_form(network):
     assert offer["about"] == config.FILE_ABOUT[config.MCP_FILE]
     assert offer["reason"] == mcp.NOT_NEEDED and not offer["recommended"]
     assert [q["id"] for q in result["mcp"]["questions"]] == ["platform", "upload", "topics", "storage", "actions", "hidden", "ai"]
+    assert result["mcp"]["ai_text"] == mcp.ai_questions_text()
+
+
+def test_ai_text_has_every_question_with_options_but_not_about_ai():
+    text = mcp.ai_questions_text()
+    for question in mcp.QUESTIONS:
+        if question["id"] == "ai":
+            assert question["text"] not in text
+            continue
+        assert question["text"] in text
+        for _, option in question["options"]:
+            assert f"- {option}" in text
+    assert "1. Как сделан ваш сайт? (один вариант)" in text and "6. Что ассистенту показывать нельзя? (можно несколько)" in text
 
 
 # --- Ответы и план ---
