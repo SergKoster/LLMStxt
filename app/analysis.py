@@ -31,6 +31,8 @@ HAS_SITEMAP = "У вас уже есть sitemap.xml. Новый можно сд
 # Сайт, текст и ссылки которого рисуют скрипты (решение владельца 2026-11-19, этап 9.2)
 JS_FULL = "Текст сайта рисуют скрипты, поэтому файл получится почти пустым."
 JS_SITEMAP = "Ссылки на страницы рисуют скрипты, поэтому карта получится почти пустой."
+# На Тильде свой файл в корень сайта не положить — не рекомендуем (решение владельца 2026-11-19)
+ON_TILDA = "На Тильде свой файл в корень сайта не положить. Сделать можно, если хотите."
 MAX_ROBOTS_SITEMAPS = 3  # сколько адресов из строк Sitemap: в robots.txt проверяем
 BAD_CERTIFICATE = (
     "У сайта неправильный сертификат https://, поэтому мы не можем безопасно его открыть. "
@@ -107,13 +109,17 @@ def offer_files(
     """
     signals = signals or mcp.Signals()
     platform = platform or site_checks.Platform()
-    if llms_txt is None:
+    if platform.kind == site_checks.TILDA:
+        llms = FileOffer(config.LLMS_FILE, False, ON_TILDA, "")
+    elif llms_txt is None:
         llms = FileOffer(config.LLMS_FILE, True, NO_LLMS, "")
     elif site_checks.llms_txt_is_standard(llms_txt):
         llms = FileOffer(config.LLMS_FILE, False, LLMS_STANDARD, "")
     else:
         llms = FileOffer(config.LLMS_FILE, True, LLMS_NOT_STANDARD, "")
-    if llms_full is None and signals.js_only:
+    if platform.kind == site_checks.TILDA:
+        full = FileOffer(config.FULL_FILE, False, ON_TILDA, "")
+    elif llms_full is None and signals.js_only:
         full = FileOffer(config.FULL_FILE, False, JS_FULL, "")
     elif llms_full is None:
         full = FileOffer(config.FULL_FILE, True, NO_FULL, "")

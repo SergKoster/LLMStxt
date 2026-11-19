@@ -115,7 +115,11 @@ def test_constructor_advice_has_no_prompt(network):  # noqa: F811
     result = analysis.analyze("https://example.com/")
     assert result["platform"] == {"kind": TILDA, "name": "Tilda"}
     assert result["advice"] and all(item["ai_prompt"] == "" for item in result["advice"])
-    assert "нельзя" in files_of(result)["llms.txt"]["about"]
+    files = files_of(result)
+    assert "нельзя" in files["llms.txt"]["about"]
+    # На Тильде свой файл не положить — не рекомендуем (решение владельца 2026-11-19)
+    for name in ("llms.txt", "llms-full.txt"):
+        assert not files[name]["recommended"] and files[name]["reason"] == analysis.ON_TILDA
 
 
 def test_ai_prompt_has_problem_code_and_task():
