@@ -216,6 +216,21 @@ def test_prompt_matches_where_data_lives():
     assert "а не со страниц" in mcp.prompts_text("https://example.com/", elsewhere, mcp.plan(elsewhere))
 
 
+@pytest.mark.parametrize("topics, storage, phrase", [
+    (["articles", "contacts"], None, None),  # вопрос 4 скрыт — фразы о месте данных нет
+    (["products"], "pages", "данные лежат прямо на страницах сайта."),
+    (["products"], "unknown", "Где лежат данные, я не знаю — найди сам."),
+])
+def test_prompt_storage_phrase(topics, storage, phrase):
+    parsed = mcp.parse_answers(answers(ai="yes", topics=topics, storage=storage))
+    first = mcp.prompts_text("https://example.com/", parsed, mcp.plan(parsed)).split("=== Промпт 2")[0]
+    assert " ." not in first and "  " not in first and "лежат ." not in first
+    if phrase:
+        assert phrase in first
+    else:
+        assert "лежат" not in first
+
+
 # --- API ---
 
 
