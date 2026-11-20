@@ -5,4 +5,4 @@ __pycache__/
 .env
 .claude/
 Задача llms.docx
-отчёт.txt
+docs/reports/
