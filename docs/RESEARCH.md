@@ -384,3 +384,22 @@ https://vercel.com/docs/mcp/deploy-mcp-servers-to-vercel · https://vercel.com/d
 https://www.netlify.com/knowledge-base/how-to-build-and-deploy-an-mcp-server-on-netlify/ ·
 https://developer.wordpress.org/news/2026/02/from-abilities-to-ai-agents-introducing-the-wordpress-mcp-adapter/ ·
 https://wordpress.org/plugins/factdesk/ · https://habr.com/ru/post/981454
+
+### Насколько уверенно работает каждый способ (2026-11-21, ответ владельца 16 этапа 11)
+
+- **Lovable Cloud:** проект Supabase принадлежит Lovable, у пользователя нет к нему доступа и
+  ключей; функцию создаёт и публикует нейросеть Lovable по просьбе в чате. Бывает, что Lovable
+  пишет «опубликовано», а функции нет. Функции Supabase по умолчанию проверяют ключ (`verify_jwt`
+  включён) — MCP-клиент без ключа получит 401, пока в настройках не выключить; бывает, что
+  настройка в файле и в панели расходятся. Итог: гарантировать нельзя — только ветка с нейросетью.
+- **Сайт на скриптах:** сервер, читающий страницы, у такого сайта ничего не найдёт, где бы он ни
+  работал. Надёжный путь — сначала включить предварительную отрисовку (наш совет), потом
+  Cloudflare.
+- **Cloudflare:** `wrangler dev` запускает тот же движок (workerd), что и Cloudflare, — сервер
+  проверяется целиком. Открытые вопросы — 10 мс процессора и доступ из России (подшаг 11.3.2).
+- **WordPress-плагин, `mcp.php`, Node.js:** проверяются целиком в Docker и локально.
+- **Яндекс Облако:** без своего аккаунта с платёжными данными не проверить.
+
+Источники: https://supabase.com/docs/guides/functions/function-configuration ·
+https://supabase.com/docs/guides/troubleshooting/cant-access-supabase-project-lovable-cloud ·
+https://docs.lovable.dev/features/edge-functions · https://github.com/orgs/supabase/discussions/42534
