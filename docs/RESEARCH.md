@@ -330,3 +330,57 @@ https://developers.cloudflare.com/agents/guides/build-mcp-server ·
 https://developers.cloudflare.com/ai-search/how-to/nlweb/ ·
 https://supabase.com/docs/guides/ai-tools/byo-mcp ·
 https://supabase.com/docs/guides/functions/examples/mcp-server-mcp-lite
+
+### Какие варианты MCP можем сделать (2026-11-21, ответ владельца 8 этапа 11)
+
+Задача: любой пользователь берёт у нас MCP для своего сайта. Разложено по месту, где работает сервер.
+
+**На хостинге сайта**
+- `mcp.php` (есть): обычный PHP-хостинг — у большинства российских сайтов он и есть (Beget,
+  Timeweb, REG.RU). Работает и на Битриксе (чтение страниц). Товары из базы Битрикса — отдельная
+  работа (решение 2026-11-18 «Битрикс — потом»).
+- **Плагин WordPress** — новичку проще FTP: архив загружается в админке («Плагины → Добавить
+  новый → Загрузить плагин»). Внутри то же, что `mcp.php`, адрес — через REST API WordPress
+  (`сайт/wp-json/…/mcp`). Готовые плагины есть, но не то: официальный WordPress MCP Adapter — для
+  управления сайтом, требует вход под пользователем WordPress и явно открытых «abilities»;
+  большинство плагинов из каталога — тоже для владельца (чтение и правка, вход по ключу).
+  Публичный «только чтение для посетителей» — единичные и новые (FactDesk, ноябрь 2026, без
+  отзывов). Свой плагин даёт ровно наши настройки из анкеты.
+
+**Вне сайта** (подходит любому сайту, в том числе конструкторам)
+- **Cloudflare Workers** — бесплатно, по сторонним источникам без карты, 100 000 запросов в сутки.
+  Ограничение бесплатного тарифа — 10 мс работы процессора на запрос; ожидание ответа сайта в них
+  не входит, но разбор большой страницы может упереться — замерить (подшаг 11.3.2). Риск для
+  России: сама Cloudflare пишет, что местные провайдеры ограничивают доступ к её сервисам. Самому
+  серверу это не мешает — ChatGPT и Claude обращаются к нему из-за рубежа, — но владельцу сайта
+  может не открыться панель. Проверить.
+- **Yandex Cloud Functions** — российский запасной вариант: 1 млн вызовов в месяц бесплатно, но
+  нужен платёжный аккаунт (нужна ли карта для бесплатного объёма — не нашли, проверить). Для
+  новичка сложнее Cloudflare.
+- **Deno Deploy** — бесплатный, похож на Cloudflare; нужен только как запасной.
+- `mcp.php` на любом другом PHP-хостинге, настроенный на чужой адрес.
+- Cloudflare AI Search / NLWeb — только если домен уже в Cloudflare; новичку не подходит.
+
+**Внутри проекта сайта** (сайты, сделанные нейросетью)
+- **Supabase Edge Functions** — бэкенд Lovable; MCP там официально поддерживается (справка
+  Supabase, `mcp-lite`), вход для MCP пока не поддерживается — для «только чтение» не мешает.
+  Проверить, может ли пользователь Lovable добавить функцию без своего аккаунта Supabase.
+- **Vercel** — функция `api/mcp` (официально, `mcp-handler`). Бесплатный тариф Hobby — только
+  для некоммерческих сайтов; по сторонним данным, функция там работает до 10 секунд.
+- **Netlify** — функция `netlify/functions/mcp.ts` (официальная инструкция Netlify).
+
+**Свой сервер (VPS)**: один файл на Node.js или Python без библиотек; PHP — тот же `mcp.php`.
+
+**Встроенные**: Wix (`сайт/_api/mcp`, см. выше), Shopify (в «На будущее»).
+
+Общее ядро: Cloudflare, Supabase, Vercel, Netlify, Deno и Node.js (18+) понимают одинаковую
+функцию `Request` → `Response`. Ядро на JavaScript пишется один раз, обёртки — по несколько
+строк. Yandex Cloud Functions — свой формат вызова, обёртка чуть больше. Python — отдельный файл.
+
+Источники: https://developers.cloudflare.com/workers/platform/limits/ ·
+https://developers.cloudflare.com/workers/platform/pricing/ ·
+https://yandex.cloud/ru/docs/functions/pricing · https://yandex.cloud/ru/docs/billing/concepts/serverless-free-tier ·
+https://vercel.com/docs/mcp/deploy-mcp-servers-to-vercel · https://vercel.com/docs/plans/hobby ·
+https://www.netlify.com/knowledge-base/how-to-build-and-deploy-an-mcp-server-on-netlify/ ·
+https://developer.wordpress.org/news/2026/02/from-abilities-to-ai-agents-introducing-the-wordpress-mcp-adapter/ ·
+https://wordpress.org/plugins/factdesk/ · https://habr.com/ru/post/981454
