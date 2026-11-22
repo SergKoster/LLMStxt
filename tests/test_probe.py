@@ -22,8 +22,8 @@ def fake_fetch(answers):
     ("status", "text"),
     [
         (401, probe.AUTH),
-        (403, probe.BLOCKED),
-        (429, probe.BLOCKED),
+        (403, probe.BLOCKED_FILES),  # генерация файлов — текст про файлы (этап 13)
+        (429, probe.BLOCKED_FILES),
         (404, probe.NOT_FOUND),
         (502, probe.SERVER_ERROR),
     ],
@@ -31,6 +31,10 @@ def fake_fetch(answers):
 def test_http_errors_get_their_text(monkeypatch, status, text):
     monkeypatch.setattr(probe, "fetch", fake_fetch({"https://example.com": Response(status, "text/html", b"")}))
     assert probe.diagnose("https://example.com") == text
+
+
+def test_blocked_analysis_text_is_not_about_files():
+    assert probe.text_for_status(403) == probe.BLOCKED and "проверить его не получится" in probe.BLOCKED
 
 
 def test_silent_site(monkeypatch):

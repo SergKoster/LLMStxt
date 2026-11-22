@@ -1,7 +1,6 @@
 const POLL_INTERVAL_MS = 3000;
 const ARCHIVE_NAME = "llms.zip";
 const COPIED_MS = 2000;
-const AI_COPY_LABEL = "Скопировать для нейросети"; // кнопка у совета (этап 9.4)
 const STATE_KEY = "llms-state"; // состояние страницы до закрытия вкладки (этап 10.1)
 const RUN_QUESTION = "run"; // «Где будет работать MCP-сервер?» — варианты зависят от ответа «Как сделан сайт» (этап 11)
 const PLATFORM_QUESTION = "platform";
@@ -68,6 +67,7 @@ const mcpDone = $("mcp-done");
 const mcpDownload = $("mcp-download");
 const mcpStale = $("mcp-stale");
 const mcpNote = $("mcp-note");
+const mcpReady = $("mcp-ready");
 
 let analysis = null; // ответ POST /analyze для текущего адреса
 let fileRows = []; // {box, status} для каждого файла
@@ -267,7 +267,6 @@ function adviceItem(item, index) {
   const panel = element("div", { id: panelId, className: "advice-details" });
   for (const line of item.details) panel.append(element("p", { textContent: line }));
   if (item.code) panel.append(element("code", { textContent: item.code }));
-  if (item.ai_prompt) panel.append(element("p", {}, [copyButton(AI_COPY_LABEL, item.ai_prompt)]));
   setExpanded(button, panel, false);
   button.addEventListener("click", () => setExpanded(button, panel, panel.hidden));
   return element("li", {}, [button, panel]);
@@ -589,6 +588,9 @@ function updateMcpStale() {
   const stale = !mcpDone.hidden && mcpGenerated !== null && mcpSelection() !== mcpGenerated;
   mcpStale.hidden = !stale;
   mcpStale.textContent = stale ? STALE_NOTE : "";
+  // Архив — от прежних ответов: скачать его больше нельзя (этап 13); вернул ответы — снова можно
+  mcpReady.hidden = stale;
+  mcpNote.hidden = stale;
 }
 
 // state: "idle" | "loading" | "error" | "done"
