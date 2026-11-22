@@ -99,6 +99,7 @@ def test_js_site_files_and_mcp(network):  # noqa: F811
     assert not result["mcp"]["recommended"] and result["mcp"]["reason"] == mcp.JS_ONLY  # вкладка MCP (этап 11)
     assert result["mcp"]["js_warning"] == mcp.JS_WARNING
     assert result["platform"] == {"kind": CODE, "name": ""}
+    assert result["site_base"] == "https://example.com/"  # адрес сайта для MCP (этап 12.1)
     assert "папку public" in files["llms.txt"]["howto"]
     first = result["advice"][0]
     assert (first["group"], first["title"]) == ("important", "ИИ-ассистенты не видят текст сайта")

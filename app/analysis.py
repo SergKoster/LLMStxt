@@ -395,6 +395,8 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
         "status": "done",
         "url": url,
         "platform": asdict(platform),  # вернётся в POST /generate: от неё зависит инструкция в архиве
+        # адрес сайта для MCP: корень домена или папка (этап 12.1) — вернётся в POST /generate-mcp
+        "site_base": mcp.site_base(main_url, platform.kind, main_answer.body),
         "files": [asdict(offer) for offer in files],
         # сначала важное, потом возможное; внутри группы — порядок проверок
         "advice": [_advice_json(item) for item in sorted(found, key=lambda a: a.group != site_checks.IMPORTANT)],

@@ -11,6 +11,8 @@
 
 const MODERN_VERSIONS = ["2026-07-28"];
 const LEGACY_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
+const BATCH_VERSION = "2025-03-26"; // пакеты запросов есть только в этой ревизии (этап 12.4)
+const MAX_BATCH = 10; // сколько запросов можно прислать одним пакетом
 const MAX_BODY_BYTES = 65536;
 const MAX_TEXT_CHARS = 15000; // столько текста страницы отдаём за раз
 const PAGES_MAX = 200; // сколько страниц сайта знает поиск
@@ -104,14 +106,22 @@ function cut(text, max) {
   return part.trimEnd() + "…";
 }
 
+/** limit от ассистента — строго как в схеме: целое 1..max, иначе ошибка инструмента (этап 12.5). */
 function limitArg(args, fallback = 10, max = 20) {
-  const value = Number.parseInt(args && args.limit, 10);
-  return Math.max(1, Math.min(max, Number.isFinite(value) ? value : fallback));
+  const value = args ? args.limit : undefined;
+  if (value === undefined || value === null) return fallback;
+  if (!Number.isInteger(value) || value < 1 || value > max) {
+    throw new ToolError(`Параметр limit должен быть целым числом от 1 до ${max}.`);
+  }
+  return value;
 }
 
+/** Строковый параметр — только строка, как в схеме; не передан — пустая строка. */
 function stringArg(args, name, maxLength = 300) {
-  const value = args && (typeof args[name] === "string" || typeof args[name] === "number") ? String(args[name]).trim() : "";
-  return Array.from(value).slice(0, maxLength).join("");
+  const value = args ? args[name] : undefined;
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") throw new ToolError(`Параметр ${name} должен быть строкой.`);
+  return Array.from(value.trim()).slice(0, maxLength).join("");
 }
 
 /** Телефоны и почта из текста — для get_contacts. */
@@ -172,6 +182,17 @@ function sameSite(url, config) {
   if (ownHost === null) ownHost = hostOf(config.site_url);
   const host = hostOf(url);
   return host !== null && host === ownHost;
+}
+
+/** Путь — внутри папки сайта: сайт может лежать в папке домена, а в корне — другой сайт (этап 12.1). */
+function inFolder(path, config) {
+  const folder = new URL(config.site_url).pathname;
+  return folder === "/" || path.startsWith(folder) || path === folder.replace(/\/$/, "");
+}
+
+/** Корень домена — там лежит robots.txt, даже если сайт в папке. */
+function domainRoot(config) {
+  return new URL("/", config.site_url).href;
 }
 
 /* ---------- Хранилище для кэша ---------- */
@@ -269,7 +290,7 @@ function pageUrl(url, config) {
     return null;
   }
   parsed.hash = "";
-  if (!sameSite(parsed, config)) return null;
+  if (!sameSite(parsed, config) || !inFolder(parsed.pathname, config)) return null;
   const path = parsed.pathname;
   if (pathHidden(path, config) || /\.(pdf|jpe?g|png|gif|webp|svg|ico|zip|rar|7z|docx?|xlsx?|pptx?|mp3|mp4|avi|mov|xml|txt|json|css|js|exe|apk)$/i.test(path)) {
     return null;
@@ -377,7 +398,7 @@ function key(config, what) {
 async function discover(config) {
   const root = config.site_url;
   let sitemaps = [root + "sitemap.xml", root + "sitemap_index.xml"];
-  const robots = await fetchSite(root + "robots.txt", config);
+  const robots = await fetchSite(domainRoot(config) + "robots.txt", config);
   if (!robots.error && robots.status === 200) {
     sitemaps = [...[...robots.body.matchAll(/^\s*Sitemap:\s*(\S+)/gim)].map((m) => m[1]), ...sitemaps];
   }
@@ -491,10 +512,16 @@ function productLine(product) {
 
 /* ---------- Данные: страницы сайта ---------- */
 
+/** Приписка ассистенту (этап 12.6, ответ владельца 2-A): поиск — по копии страниц, точные данные — в get_page. */
+function freshNote() {
+  return `\n\n(Цены и наличие здесь — по копии страниц не старше ${Math.round(PAGE_TTL_S / 60)} минут. Точные — через get_page по адресу страницы.)`;
+}
+
 async function pagesCall(name, args, config, store) {
   switch (name) {
     case "search_site": {
       const list = words(stringArg(args, "query"));
+      const limit = limitArg(args);
       if (!list.length) throw new ToolError("Укажите, что искать.");
       const cache = await refresh(config, store, SEARCH_BUDGET_MS);
       const scored = [];
@@ -514,9 +541,9 @@ async function pagesCall(name, args, config, store) {
         if (seen.has(id)) continue;
         seen.add(id);
         lines.push(`- ${page.title}\n  ${url}\n  ${snippet(page.text, list)}`);
-        if (lines.length >= limitArg(args)) break;
+        if (lines.length >= limit) break;
       }
-      return (lines.length ? lines.join("\n") : "Ничего не найдено.") + coverageNote(cache);
+      return (lines.length ? lines.join("\n") + freshNote() : "Ничего не найдено.") + coverageNote(cache);
     }
     case "get_page": {
       const url = pageUrl(stringArg(args, "url", 2000), config);
@@ -567,12 +594,15 @@ async function pagesCall(name, args, config, store) {
       return result.trim() || "Контакты на сайте не найдены.";
     }
     case "list_products": {
-      const cache = await refresh(config, store, SEARCH_BUDGET_MS);
       const list = words(stringArg(args, "query"));
+      const limit = limitArg(args);
+      const cache = await refresh(config, store, SEARCH_BUDGET_MS);
       const lines = [];
       const seen = new Set();
+      let any = false; // есть ли на просмотренных страницах товары вообще
       for (const page of Object.values(cache.pages)) {
         for (const product of page.products) {
+          any = true;
           const id = product.name + "|" + product.url;
           const name = product.name.toLowerCase();
           if (seen.has(id) || !list.every((word) => name.includes(word))) continue;
@@ -580,16 +610,20 @@ async function pagesCall(name, args, config, store) {
           lines.push(productLine(product) + "\n  " + product.url);
         }
       }
-      const empty = "Товары с ценами не найдены: на страницах нет разметки товаров. Попробуйте search_site.";
-      return (lines.length ? lines.slice(0, limitArg(args)).join("\n") : empty) + coverageNote(cache);
+      if (lines.length) return lines.slice(0, limit).join("\n") + freshNote() + coverageNote(cache);
+      const empty = any
+        ? `Товаров по запросу «${stringArg(args, "query")}» не найдено. Попробуйте другое слово или list_products без query.`
+        : "Товары с ценами не найдены: на страницах нет разметки товаров. Попробуйте search_site.";
+      return empty + coverageNote(cache);
     }
     case "list_articles": {
-      const cache = await refresh(config, store, SEARCH_BUDGET_MS);
       const list = words(stringArg(args, "query"));
+      const limit = limitArg(args);
+      const cache = await refresh(config, store, SEARCH_BUDGET_MS);
       const articles = Object.entries(cache.pages)
         .filter(([, page]) => page.article && list.every((word) => (page.title + " " + page.text).toLowerCase().includes(word)))
         .sort((a, b) => (b[1].date > a[1].date ? 1 : b[1].date < a[1].date ? -1 : 0))
-        .slice(0, limitArg(args));
+        .slice(0, limit);
       const lines = articles.map(([url, page]) => `- ${page.date ? page.date + " " : ""}${page.title}\n  ${url}\n  ${snippet(page.text, list)}`);
       return (lines.length ? lines.join("\n") : "Статьи не найдены.") + coverageNote(cache);
     }
@@ -734,17 +768,17 @@ async function selfCheck(config, store) {
 
 const rates = new Map();
 
-function rateLimited(config, ip) {
+function rateLimited(config, ip, add = 1) {
   const limit = Number(config.rate_limit_per_minute) || 0;
   if (limit <= 0) return false;
   const minute = Math.floor(Date.now() / 60000);
   const item = rates.get(ip);
   if (!item || item.minute !== minute) {
     if (rates.size > 10000) rates.clear();
-    rates.set(ip, { minute, count: 1 });
-    return false;
+    rates.set(ip, { minute, count: add });
+    return add > limit;
   }
-  item.count++;
+  item.count += add;
   return item.count > limit;
 }
 
@@ -852,20 +886,45 @@ async function handle(request, ctx = {}) {
   } catch {
     return json(400, rpcError(null, -32700, "Parse error"));
   }
-  if (Array.isArray(message)) return json(400, rpcError(null, -32600, "Batch requests are not supported"));
-  if (!message || typeof message !== "object" || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
-    return json(400, rpcError(message && message.id !== undefined ? message.id : null, -32600, "Invalid request"));
+  if (!Array.isArray(message)) {
+    const [status, payload] = await handleMessage(message, request, config, store, false);
+    return json(status, payload);
+  }
+
+  // Пакет запросов (этап 12.4) — только у клиентов ревизии 2025-03-26: в ней заголовка версии ещё нет
+  const headerVersion = request.headers.get("mcp-protocol-version");
+  if (headerVersion !== null && headerVersion !== BATCH_VERSION) {
+    return json(400, rpcError(null, -32600, "Batch requests are not supported in this protocol version"));
+  }
+  if (!message.length) return json(400, rpcError(null, -32600, "Invalid request: empty batch"));
+  if (message.length > MAX_BATCH) return json(400, rpcError(null, -32600, `Batch too large: at most ${MAX_BATCH} requests`));
+  if (message.length > 1 && rateLimited(config, ctx.ip || "unknown", message.length - 1)) { // каждый запрос пакета — в лимите
+    return json(429, rpcError(null, -32000, "Too many requests, try again in a minute"), { "Retry-After": "60" });
+  }
+  const answers = [];
+  for (const item of message) {
+    const [, payload] = await handleMessage(item, request, config, store, true);
+    if (payload !== null) answers.push(payload);
+  }
+  return answers.length ? json(200, answers) : json(202, null);
+}
+
+/** Ответ на одно сообщение JSON-RPC: [код HTTP, тело или null]. В пакете код не нужен. */
+async function handleMessage(message, request, config, store, inBatch) {
+  if (!message || typeof message !== "object" || Array.isArray(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
+    return [400, rpcError(message && typeof message === "object" && message.id !== undefined ? message.id : null, -32600, "Invalid request")];
   }
   const method = message.method;
   const params = message.params && typeof message.params === "object" && !Array.isArray(message.params) ? message.params : {};
-  if (!("id" in message)) return json(202, null); // уведомление — ответа не нужно
+  if (!("id" in message)) return [202, null]; // уведомление — ответа не нужно
   const id = message.id;
-  if (typeof id !== "string" && !Number.isInteger(id)) return json(400, rpcError(null, -32600, "Invalid request id"));
+  if (typeof id !== "string" && !Number.isInteger(id)) return [400, rpcError(null, -32600, "Invalid request id")];
 
   // Старые клиенты: рукопожатие initialize. Сессии не заводим (в 2025-xx она необязательна).
   if (method === "initialize") {
+    if (inBatch) return [400, rpcError(id, -32600, "initialize must not be part of a batch")];
     const asked = params.protocolVersion;
-    return json(200, {
+    return [200, {
       jsonrpc: "2.0",
       id,
       result: {
@@ -874,7 +933,7 @@ async function handle(request, ctx = {}) {
         serverInfo: serverInfo(config),
         instructions: instructions(config),
       },
-    });
+    }];
   }
 
   const meta = params._meta && typeof params._meta === "object" ? params._meta : {};
@@ -883,16 +942,16 @@ async function handle(request, ctx = {}) {
   const modern = bodyVersion !== null || (headerVersion !== null && !LEGACY_VERSIONS.includes(headerVersion));
   if (modern) {
     if (bodyVersion === null || headerVersion !== bodyVersion) {
-      return json(400, rpcError(id, -32020, "Header mismatch: MCP-Protocol-Version header must match _meta protocolVersion"));
+      return [400, rpcError(id, -32020, "Header mismatch: MCP-Protocol-Version header must match _meta protocolVersion")];
     }
     if (!MODERN_VERSIONS.includes(bodyVersion)) {
-      return json(400, rpcError(id, -32022, "Unsupported protocol version", { supported: [...MODERN_VERSIONS, ...LEGACY_VERSIONS], requested: bodyVersion }));
+      return [400, rpcError(id, -32022, "Unsupported protocol version", { supported: [...MODERN_VERSIONS, ...LEGACY_VERSIONS], requested: bodyVersion })];
     }
     if (request.headers.get("mcp-method") !== method) {
-      return json(400, rpcError(id, -32020, "Header mismatch: Mcp-Method header must match method"));
+      return [400, rpcError(id, -32020, "Header mismatch: Mcp-Method header must match method")];
     }
     if (method === "tools/call" && headerValue(request.headers.get("mcp-name")) !== (params.name === undefined ? null : params.name)) {
-      return json(400, rpcError(id, -32020, "Header mismatch: Mcp-Name header must match params.name"));
+      return [400, rpcError(id, -32020, "Header mismatch: Mcp-Name header must match params.name")];
     }
   }
 
@@ -900,13 +959,13 @@ async function handle(request, ctx = {}) {
   try {
     result = await dispatch(method, params, config, store, modern);
   } catch (error) {
-    if (error instanceof RangeError) return json(200, rpcError(id, -32602, error.message));
-    return json(200, rpcError(id, -32603, "Internal error"));
+    if (error instanceof RangeError) return [200, rpcError(id, -32602, error.message)];
+    return [200, rpcError(id, -32603, "Internal error")];
   }
-  if (result === null) return json(modern ? 404 : 200, rpcError(id, -32601, "Method not found"));
+  if (result === null) return [modern ? 404 : 200, rpcError(id, -32601, "Method not found")];
   if (modern) {
     result.resultType = "complete";
     result._meta = { "io.modelcontextprotocol/serverInfo": serverInfo(config) };
   }
-  return json(200, { jsonrpc: "2.0", id, result });
+  return [200, { jsonrpc: "2.0", id, result }];
 }

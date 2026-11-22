@@ -613,6 +613,7 @@ async function requestMcp(answers, quiet = false) {
         mcp: answers,
         platform: analysis.platform, // для заготовок «внутри проекта»
         js_only: Boolean(analysis.mcp.js_warning),
+        site_base: analysis.site_base || null, // корень домена или папка сайта (этап 12.1)
       }),
     });
     if (!response.ok) {

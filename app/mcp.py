@@ -36,7 +36,7 @@ PROMPTS_FILE = "ПРОМПТЫ.txt"
 PROJECT_DIR = "для-нейросети"  # заготовки «внутри проекта» для ветки с нейросетью
 ARCHIVE_NAME = "mcp-server.zip"
 PLUGIN_ARCHIVE_NAME = f"{PLUGIN_SLUG}.zip"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"  # этап 12: сайт в папке, пакеты, PHP без mbstring
 RATE_LIMIT_PER_MINUTE = 60  # запросов к серверу с одного IP в минуту (решил агент)
 MAX_OTHER_CHARS = 500  # поле «Другое» в вопросе «Что показывать нельзя»
 MAX_OTHER_LINES = 20
@@ -147,16 +147,83 @@ WIX_MCP_PROBE = json.dumps({
 }).encode()
 
 
+def _wixsite_base(url: str) -> str:
+    """Бесплатный сайт Wix: адрес — с папкой (имя.wixsite.com/сайт/); иначе ""."""
+    parsed = urlparse(url)
+    if not (parsed.hostname or "").lower().endswith(".wixsite.com"):
+        return ""
+    first = [part for part in parsed.path.split("/") if part][:1]
+    return f"{parsed.scheme}://{parsed.netloc}/{first[0]}/" if first else ""
+
+
 def wix_mcp_url(main_url: str) -> str:
     """Адрес встроенного MCP сайта на Wix: сайт/_api/mcp. У бесплатных сайтов адрес сайта — с папкой
     (имя.wixsite.com/сайт), тогда и MCP — в этой папке."""
     parsed = urlparse(main_url)
-    base = f"{parsed.scheme}://{parsed.netloc}/"
-    if (parsed.hostname or "").lower().endswith(".wixsite.com"):
-        first = [part for part in parsed.path.split("/") if part][:1]
-        if first:
-            base += first[0] + "/"
-    return base + "_api/mcp"
+    return (_wixsite_base(main_url) or f"{parsed.scheme}://{parsed.netloc}/") + "_api/mcp"
+
+
+# --- Где лежит сайт: в корне домена или в папке (этап 12.1, ответ владельца 1-B) ---
+
+_LINK_TAG = re.compile(rb"<link\b[^>]*>", re.I)
+_ATTR = re.compile(rb"""\b(rel|href)\s*=\s*["']([^"']*)["']""", re.I)
+
+
+def wordpress_root(body: bytes, page_url: str) -> str:
+    """Адрес установки WordPress из кода страницы: <link rel="https://api.w.org/" href="…/wp-json/">.
+    WordPress пишет его на каждой странице. "" — ссылки нет."""
+    for tag in _LINK_TAG.findall(body[:262144]):
+        attrs = {name.lower(): value for name, value in _ATTR.findall(tag)}
+        if attrs.get(b"rel", b"").strip().lower() != b"https://api.w.org/" or not attrs.get(b"href"):
+            continue
+        href = urlparse(urljoin(page_url, attrs[b"href"].decode("utf-8", "replace").strip()))
+        if href.scheme not in ("http", "https") or not href.netloc:
+            return ""
+        path = href.path if href.path.endswith("/") else href.path + "/"
+        for tail in ("index.php/wp-json/", "wp-json/"):  # «простые» ссылки: …/?rest_route=/ — путь как есть
+            if path.endswith(tail):
+                path = path[: -len(tail)]
+                break
+        return f"{href.scheme}://{href.netloc}{path or '/'}"
+    return ""
+
+
+def site_base(url: str, platform_kind: str = "", body: bytes = b"") -> str:
+    """Адрес сайта, который читает MCP-сервер (правило владельца 1-B): корень домена, а папка —
+    только когда сайт точно в ней: бесплатный Wix, WordPress с адресом установки в папке (по коду
+    страницы) или адрес оканчивается на «/» и сайт не WordPress."""
+    parsed = urlparse(url)
+    root = f"{parsed.scheme}://{parsed.netloc}/"
+    wix = _wixsite_base(url)
+    if wix:
+        return wix
+    if platform_kind == site_checks.WORDPRESS:
+        found = wordpress_root(body, url) if body else ""
+        return found if found and _host(found) == _host(url) else root
+    path = parsed.path
+    if path.endswith("/") and path != "/" and "//" not in path:
+        return root + path.lstrip("/")
+    return root
+
+
+def _answered_kind(answers: "Answers") -> str:
+    """Платформа по ответу анкеты — когда адреса сайта из анализа нет."""
+    return site_checks.WORDPRESS if answers.platform == "wordpress" else ""
+
+
+def accept_base(base: object, url: str) -> str:
+    """Адрес сайта из ответа /analyze, если ему можно верить: тот же сайт (www не важен), http(s),
+    путь — папка (с «/» на конце), без параметров. Иначе "" — тогда адрес считается по одному url."""
+    if not isinstance(base, str) or len(base) > 2000 or not base.isprintable():
+        return ""
+    parsed = urlparse(base)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.query or parsed.fragment:
+        return ""
+    if parsed.username or parsed.password or _host(base) != _host(url) or parsed.port != urlparse(url).port:
+        return ""
+    if not parsed.path.startswith("/") or not parsed.path.endswith("/") or "//" in parsed.path or "/../" in parsed.path:
+        return ""
+    return base
 
 
 def is_mcp_answer(status: int, body: bytes) -> bool:
@@ -594,9 +661,10 @@ def tools_for(answers: Answers) -> list[str]:
 
 
 def server_config(site_url: str, answers: Answers, source: str = "pages") -> dict:
-    parsed = urlparse(site_url)
+    """site_url — адрес сайта (site_base): корень домена или папка с «/» на конце. Адрес страницы
+    сводится к сайту по тому же правилу (для готового site_base ничего не меняется)."""
     return {
-        "site_url": f"{parsed.scheme}://{parsed.netloc}/",
+        "site_url": site_base(site_url),
         "source": source,
         "tools": tools_for(answers),
         "topics": answers.topics,
@@ -699,13 +767,16 @@ def server_file(plan_: Plan) -> str:
     return PHP_FILE
 
 
-def build(site_url: str, answers: Answers, plan_: Plan, js_only: bool = False) -> tuple[str, bytes]:
+def build(
+    site_url: str, answers: Answers, plan_: Plan, js_only: bool = False, base: str = ""
+) -> tuple[str, bytes]:
     """Архив для скачивания: (имя архива, байты zip).
 
     Плагин WordPress — сам архив плагина (папка site-mcp внутри): его загружают в WordPress не
     распаковывая, инструкция лежит в той же папке. Остальное — файл сервера и ИНСТРУКЦИЯ.txt.
+    base — адрес сайта из анализа (site_base); пусто — считается по одному site_url.
     """
-    server = server_config(site_url, answers, plan_.source)
+    server = server_config(base or site_base(site_url, _answered_kind(answers)), answers, plan_.source)
     name = server_file(plan_)
     files: dict[str, str] = {}
     if plan_.method == PLUGIN:
@@ -719,7 +790,9 @@ def build(site_url: str, answers: Answers, plan_: Plan, js_only: bool = False) -
     folder = f"{PLUGIN_SLUG}/" if plan_.method == PLUGIN else ""
     if plan_.prompts:
         files[folder + PROMPTS_FILE] = prompts_text(server["site_url"], answers, plan_)
-    files[folder + config.INSTRUCTION_NAME] = instruction_text(site_url, answers, plan_, js_only) + "\r\n"
+    files[folder + config.INSTRUCTION_NAME] = (
+        instruction_text(site_url, answers, plan_, js_only, server["site_url"]) + "\r\n"
+    )
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for path, text in files.items():
@@ -857,9 +930,10 @@ def _works(address: str) -> str:
 
 
 def method_steps(site_url: str, plan_: Plan) -> list[str]:
-    """Шаги установки для выбранного способа (без общего пояснения про MCP)."""
+    """Шаги установки для выбранного способа (без общего пояснения про MCP). site_url — адрес сайта
+    (site_base): у сайта в папке и адреса сервера — в этой папке."""
     root = urlparse(site_url)
-    site = f"https://{root.netloc}"
+    site = f"https://{root.netloc}{root.path.rstrip('/')}"
     if plan_.method == PLUGIN:
         address = f"{site}/mcp"
         return _steps([
@@ -917,7 +991,7 @@ def method_steps(site_url: str, plan_: Plan) -> list[str]:
     ]) + [_HTTPS, "Чтобы отключить сервер, остановите службу: systemctl disable --now site-mcp."]
 
 
-def instruction_text(site_url: str, answers: Answers, plan_: Plan, js_only: bool = False) -> str:
+def instruction_text(site_url: str, answers: Answers, plan_: Plan, js_only: bool = False, base: str = "") -> str:
     """ИНСТРУКЦИЯ.txt для MCP-сервера (CRLF — для Блокнота)."""
     lines = [config.MCP_FILE, config.FILE_ABOUT[config.MCP_FILE], ""]
     if answers.platform == "wix":
@@ -928,7 +1002,7 @@ def instruction_text(site_url: str, answers: Answers, plan_: Plan, js_only: bool
         ]
     if js_only:
         lines += [JS_WARNING, ""]
-    lines += method_steps(site_url, plan_)
+    lines += method_steps(base or site_base(site_url, _answered_kind(answers)), plan_)
     tools = "; ".join(_TOOL_TEXT[t] for t in tools_for(answers))
     lines += [
         "",

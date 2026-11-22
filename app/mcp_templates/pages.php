@@ -115,6 +115,21 @@ function mcp_absolute($href, $base)
     return $root . $dir . $href;
 }
 
+/** Путь — внутри папки сайта: сайт может лежать в папке домена, а в корне — другой сайт (этап 12.1). */
+function mcp_in_folder($path, $config)
+{
+    $folder = rawurldecode((string)parse_url($config['site_url'], PHP_URL_PATH));
+    $path = rawurldecode((string)$path);
+    return $folder === '' || $folder === '/' || strpos($path, $folder) === 0 || $path === rtrim($folder, '/');
+}
+
+/** Корень домена — там лежит robots.txt, даже если сайт в папке. */
+function mcp_domain_root($config)
+{
+    $parts = parse_url($config['site_url']);
+    return $parts['scheme'] . '://' . $parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : '') . '/';
+}
+
 /** Адрес похож на страницу этого сайта, которую можно показывать. */
 function mcp_page_url($url, $config)
 {
@@ -123,6 +138,9 @@ function mcp_page_url($url, $config)
         return null;
     }
     $path = (string)parse_url($url, PHP_URL_PATH);
+    if (!mcp_in_folder($path, $config)) {
+        return null;
+    }
     if (mcp_path_hidden($path, $config) || preg_match('~\.(pdf|jpe?g|png|gif|webp|svg|ico|zip|rar|7z|docx?|xlsx?|pptx?|mp3|mp4|avi|mov|xml|txt|json|css|js|exe|apk)$~i', $path)) {
         return null;
     }
@@ -232,7 +250,7 @@ function mcp_discover($config)
 {
     $root = $config['site_url'];
     $sitemaps = array($root . 'sitemap.xml', $root . 'sitemap_index.xml');
-    $robots = mcp_fetch($root . 'robots.txt', $config);
+    $robots = mcp_fetch(mcp_domain_root($config) . 'robots.txt', $config);
     if ($robots && $robots[0] === 200 && preg_match_all('~^\s*Sitemap:\s*(\S+)~im', $robots[2], $m)) {
         $sitemaps = array_merge($m[1], $sitemaps);
     }
@@ -314,26 +332,33 @@ function mcp_coverage_note($cache)
     return $read < $total ? "\n\n(Просмотрено $read из $total страниц сайта. Повторите запрос позже — сервер дочитает остальные.)" : '';
 }
 
+/** Приписка ассистенту (этап 12.6, ответ владельца 2-A): поиск — по копии страниц, точные данные — в get_page. */
+function mcp_fresh_note()
+{
+    return "\n\n(Цены и наличие здесь — по копии страниц не старше " . (int)round(MCP_PAGE_TTL / 60)
+        . ' минут. Точные — через get_page по адресу страницы.)';
+}
+
 function mcp_words($text)
 {
-    $words = preg_split('~[^\p{L}\p{N}]+~u', mb_strtolower((string)$text, 'UTF-8'), -1, PREG_SPLIT_NO_EMPTY);
+    $words = preg_split('~[^\p{L}\p{N}]+~u', mcp_strtolower((string)$text), -1, PREG_SPLIT_NO_EMPTY);
     return array_values(array_filter($words, function ($word) {
-        return mb_strlen($word, 'UTF-8') >= 2;
+        return mcp_strlen($word) >= 2;
     }));
 }
 
 function mcp_snippet($text, $words)
 {
-    $lower = mb_strtolower($text, 'UTF-8');
+    $lower = mcp_strtolower($text);
     $at = 0;
     foreach ($words as $word) {
-        $found = mb_strpos($lower, $word, 0, 'UTF-8');
+        $found = mcp_strpos($lower, $word, 0);
         if ($found !== false) {
             $at = max(0, $found - 100);
             break;
         }
     }
-    $snippet = preg_replace('~\s+~u', ' ', mb_substr($text, $at, 300, 'UTF-8'));
+    $snippet = preg_replace('~\s+~u', ' ', mcp_substr($text, $at, 300));
     return ($at > 0 ? '…' : '') . mcp_cut($snippet, 300);
 }
 
@@ -350,7 +375,7 @@ function mcp_pages_selfcheck($config)
         return $head . ' Но сайт ' . $config['site_url'] . ' ответил ошибкой ' . $home[0]
             . ' — серверу нечего читать. Проверьте адрес сайта в настройках в начале файла.';
     }
-    if (mb_strlen(mcp_html_to_text($home[2]), 'UTF-8') < 200 && preg_match('~<div[^>]+id=["\'](root|app|__next)["\']~i', $home[2])) {
+    if (mcp_strlen(mcp_html_to_text($home[2])) < 200 && preg_match('~<div[^>]+id=["\'](root|app|__next)["\']~i', $home[2])) {
         return $head . ' Сайт ' . $config['site_url'] . ' открывается, но его текст рисуют скрипты — серверу почти '
             . 'нечего читать. Включите на сайте предварительную отрисовку страниц.';
     }
@@ -378,14 +403,15 @@ function mcp_pages_call($name, $args, $config)
     switch ($name) {
         case 'search_site':
             $words = mcp_words(mcp_arg_string($args, 'query'));
+            $limit = mcp_limit($args);
             if (!$words) {
                 throw new McpToolError('Укажите, что искать.');
             }
             $cache = mcp_refresh($config, MCP_SEARCH_BUDGET);
             $scores = array();
             foreach ($cache['pages'] as $url => $page) {
-                $title = mb_strtolower($page['title'], 'UTF-8');
-                $text = mb_strtolower($page['text'], 'UTF-8');
+                $title = mcp_strtolower($page['title']);
+                $text = mcp_strtolower($page['text']);
                 $score = 0;
                 foreach ($words as $word) {
                     $score += 5 * substr_count($title, $word) + min(20, substr_count($text, $word));
@@ -405,11 +431,11 @@ function mcp_pages_call($name, $args, $config)
                 }
                 $seen[$key] = true;
                 $lines[] = '- ' . $page['title'] . "\n  " . $url . "\n  " . mcp_snippet($page['text'], $words);
-                if (count($lines) >= mcp_limit($args)) {
+                if (count($lines) >= $limit) {
                     break;
                 }
             }
-            return ($lines ? implode("\n", $lines) : 'Ничего не найдено.') . mcp_coverage_note($cache);
+            return ($lines ? implode("\n", $lines) . mcp_fresh_note() : 'Ничего не найдено.') . mcp_coverage_note($cache);
 
         case 'get_page':
             $url = mcp_page_url(mcp_arg_string($args, 'url', 2000), $config);
@@ -460,19 +486,22 @@ function mcp_pages_call($name, $args, $config)
             return trim($result) === '' ? 'Контакты на сайте не найдены.' : trim($result);
 
         case 'list_products':
-            $cache = mcp_refresh($config, MCP_SEARCH_BUDGET);
             $words = mcp_words(mcp_arg_string($args, 'query'));
+            $limit = mcp_limit($args);
+            $cache = mcp_refresh($config, MCP_SEARCH_BUDGET);
             $lines = array();
             $seen = array();
+            $any = false; // есть ли на просмотренных страницах товары вообще
             foreach ($cache['pages'] as $page) {
                 foreach ($page['products'] as $product) {
+                    $any = true;
                     $key = $product['name'] . '|' . $product['url'];
                     if (isset($seen[$key])) {
                         continue;
                     }
-                    $name = mb_strtolower($product['name'], 'UTF-8');
+                    $name = mcp_strtolower($product['name']);
                     foreach ($words as $word) {
-                        if (mb_strpos($name, $word, 0, 'UTF-8') === false) {
+                        if (mcp_strpos($name, $word, 0) === false) {
                             continue 2;
                         }
                     }
@@ -481,21 +510,27 @@ function mcp_pages_call($name, $args, $config)
                         . ($product['stock'] !== '' ? ' (' . $product['stock'] . ')' : '') . "\n  " . $product['url'];
                 }
             }
-            $lines = array_slice($lines, 0, mcp_limit($args));
-            $empty = 'Товары с ценами не найдены: на страницах нет разметки товаров. Попробуйте search_site.';
-            return ($lines ? implode("\n", $lines) : $empty) . mcp_coverage_note($cache);
+            $lines = array_slice($lines, 0, $limit);
+            if ($lines) {
+                return implode("\n", $lines) . mcp_fresh_note() . mcp_coverage_note($cache);
+            }
+            $empty = $any
+                ? 'Товаров по запросу «' . mcp_arg_string($args, 'query') . '» не найдено. Попробуйте другое слово или list_products без query.'
+                : 'Товары с ценами не найдены: на страницах нет разметки товаров. Попробуйте search_site.';
+            return $empty . mcp_coverage_note($cache);
 
         case 'list_articles':
-            $cache = mcp_refresh($config, MCP_SEARCH_BUDGET);
             $words = mcp_words(mcp_arg_string($args, 'query'));
+            mcp_limit($args); // неверный limit — ошибка до чтения сайта
+            $cache = mcp_refresh($config, MCP_SEARCH_BUDGET);
             $articles = array();
             foreach ($cache['pages'] as $url => $page) {
                 if (empty($page['article'])) {
                     continue;
                 }
-                $haystack = mb_strtolower($page['title'] . ' ' . $page['text'], 'UTF-8');
+                $haystack = mcp_strtolower($page['title'] . ' ' . $page['text']);
                 foreach ($words as $word) {
-                    if (mb_strpos($haystack, $word, 0, 'UTF-8') === false) {
+                    if (mcp_strpos($haystack, $word, 0) === false) {
                         continue 2;
                     }
                 }

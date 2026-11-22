@@ -91,8 +91,14 @@ def check(url, calls):
     assert status == 200 and body["error"]["code"] == -32602, body
 
     # --- Ошибки запроса ---
-    status, body = post(url, [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}])
+    # Пакеты — только у клиентов 2025-03-26 (заголовка версии нет), этап 12.4
+    status, body = post(url, [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}], {"MCP-Protocol-Version": LEGACY})
     assert status == 400, body
+    status, body = post(url, [{"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"jsonrpc": "2.0", "id": 2, "method": "ping"}])
+    assert status == 200 and [item["id"] for item in body] == [1, 2], body
+    # limit — строго по схеме, этап 12.5
+    status, body = modern(url, "tools/call", {"name": "search_site", "arguments": {"query": "а", "limit": 21}}, name="search_site")
+    assert status == 200 and body["result"]["isError"] is True, body
     status, body = post(url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, {"Origin": "https://evil.example"})
     assert status == 403, body
 

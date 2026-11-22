@@ -111,6 +111,7 @@ class GenerateMcpRequest(BaseModel):
     mcp: Any = None  # ответы анкеты; проверяет mcp.parse_answers
     platform: Any = None  # из ответа /analyze — для заготовок «внутри проекта»
     js_only: Any = False  # текст сайта рисуют скрипты (из анализа) — предупреждение в инструкции
+    site_base: Any = None  # адрес сайта из анализа (корень или папка, этап 12.1); проверяет mcp.accept_base
 
 
 def _platform(raw: Any) -> site_checks.Platform:
@@ -236,7 +237,8 @@ def generate_mcp(body: GenerateMcpRequest):
     except mcp.McpError as exc:
         return _error(422, str(exc))
     plan = mcp.plan(answers, _platform(body.platform))
-    name, data = mcp.build(url, answers, plan, js_only=body.js_only is True)
+    base = mcp.accept_base(body.site_base, url)
+    name, data = mcp.build(url, answers, plan, js_only=body.js_only is True, base=base)
     return Response(data, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 

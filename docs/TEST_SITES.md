@@ -186,6 +186,14 @@ php.testsparker.com - устаревшая версия php
 | woocommerce.com | WordPress + WooCommerce | — | — | товары с ценой и наличием через Store API (JS и PHP) |
 | WordPress 6 в Docker | WordPress | — | — | плагин загружен через админку, `/?site-mcp` и `/mcp`, рядом `mcp.php` — сайт не падает |
 
+## 10. Этап 12: сайт в папке и исправления MCP (2026-11-22)
+
+| Сайт | Что проверять | Результат |
+|---|---|---|
+| wordpress.org/news/ | WordPress в папке `/news/`: `site_base` в `/analyze`, `site_url` в архиве | `https://wordpress.org/news/`; Worker читает статьи блога, а не главную wordpress.org |
+| Стенд Кодекса (`docs/reports/mcp-qa-20261122/`, сайт `/tenant/`) | сайт в папке, в корне — другой магазин | повторён в `tests/test_mcp_servers.py`: в списке и поиске — только «Берилл» |
+| `*.wixsite.com/сайт` | бесплатный Wix: свой сервер читает папку сайта | вживую не проверено — нужен адрес такого сайта |
+
 ### Тестовый сайт «со всеми проблемами» (2026-11-18)
 
 `tests/demo_site.py` — сайт, который собирается в тестах и поднимается на этом компьютере

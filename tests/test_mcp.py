@@ -433,3 +433,59 @@ def test_analysis_checks_builtin_wix_mcp(network, monkeypatch, answer, has_guide
     assert asked == ["https://example.com/_api/mcp"]
     assert (form["wix"] is not None) == has_guide
     assert form["prefill"]["platform"] == "wix" and form["prefill"]["run"] == mcp.CLOUDFLARE
+
+
+# --- Сайт в папке (этап 12.1, правило владельца 1-B) ---
+
+WP_LINK = b'<link rel="https://api.w.org/" href="https://www.shop.ru/blog/wp-json/" />'
+
+
+@pytest.mark.parametrize("url, kind, body, base", [
+    ("https://shop.ru/", "", b"", "https://shop.ru/"),
+    ("https://shop.ru/catalog/lamp", "", b"", "https://shop.ru/"),  # внутренняя страница — весь сайт
+    ("https://shop.ru/tenant/", "", b"", "https://shop.ru/tenant/"),  # адрес с «/» на конце — папка
+    ("https://shop.ru/tenant/index.html?x=1", "", b"", "https://shop.ru/"),
+    ("https://name.wixsite.com/mysite/about", site_checks.WIX, b"", "https://name.wixsite.com/mysite/"),
+    ("https://shop.ru/blog/about/", site_checks.WORDPRESS, WP_LINK, "https://www.shop.ru/blog/"),
+    ("https://shop.ru/about/", site_checks.WORDPRESS, b'<link href="/wp-json/" rel="https://api.w.org/">', "https://shop.ru/"),
+    ("https://shop.ru/about/", site_checks.WORDPRESS, b"", "https://shop.ru/"),  # WordPress без ссылки — корень
+    ("https://shop.ru/x/", site_checks.WORDPRESS, b'<link rel="https://api.w.org/" href="https://shop.ru/x/?rest_route=/">', "https://shop.ru/x/"),
+    ("https://shop.ru/", site_checks.WORDPRESS, b'<link rel="https://api.w.org/" href="https://evil.ru/wp-json/">', "https://shop.ru/"),
+])
+def test_site_base(url, kind, body, base):
+    assert mcp.site_base(url, kind, body) == base
+    assert mcp.server_config(base, mcp.parse_answers(answers()))["site_url"] == base  # готовый адрес не меняется
+
+
+@pytest.mark.parametrize("given, ok", [
+    ("https://www.shop.ru/blog/", True),
+    ("http://shop.ru/", True),
+    ("https://evil.ru/blog/", False),
+    ("https://shop.ru/blog", False),
+    ("https://shop.ru/blog/?x=1", False),
+    ("https://shop.ru:8080/blog/", False),
+    ("https://user@shop.ru/blog/", False),
+    ("javascript:alert(1)//", False),
+    (None, False),
+    (["https://shop.ru/"], False),
+])
+def test_accept_base(given, ok):
+    assert mcp.accept_base(given, "https://shop.ru/blog/post") == (given if ok else "")
+
+
+def test_steps_for_wordpress_in_folder_point_into_folder():
+    parsed = mcp.parse_answers(answers(platform="wordpress", run="plugin"))
+    steps = "\n".join(mcp.method_steps("https://shop.ru/blog/", mcp.plan(parsed)))
+    assert "https://shop.ru/blog/mcp" in steps and "https://shop.ru/blog/?site-mcp" in steps
+    parsed = mcp.parse_answers(answers(platform="wordpress", run="hosting"))
+    assert "https://shop.ru/blog/mcp.php" in "\n".join(mcp.method_steps("https://shop.ru/blog/", mcp.plan(parsed)))
+
+
+def test_generate_mcp_uses_site_base_from_analysis(client):
+    response = client.post("/generate-mcp", json={
+        "url": "https://example.com/blog/post", "mcp": answers(), "site_base": "https://example.com/blog/"})
+    files = unzip(response)
+    assert js_settings_of(files[mcp.WORKER_FILE])["site_url"] == "https://example.com/blog/"
+    response = client.post("/generate-mcp", json={
+        "url": "https://example.com/blog/post", "mcp": answers(), "site_base": "https://other.example/blog/"})
+    assert js_settings_of(unzip(response)[mcp.WORKER_FILE])["site_url"] == "https://example.com/"  # чужой — не верим
