@@ -96,7 +96,8 @@ def test_js_site_files_and_mcp(network):  # noqa: F811
     assert files["llms.txt"]["recommended"]
     assert not files["llms-full.txt"]["recommended"] and files["llms-full.txt"]["reason"] == analysis.JS_FULL
     assert not files["sitemap.xml"]["recommended"] and files["sitemap.xml"]["reason"] == analysis.JS_SITEMAP
-    assert not files["MCP-сервер"]["recommended"] and files["MCP-сервер"]["reason"] == mcp.JS_ONLY
+    assert not result["mcp"]["recommended"] and result["mcp"]["reason"] == mcp.JS_ONLY  # вкладка MCP (этап 11)
+    assert result["mcp"]["js_warning"] == mcp.JS_WARNING
     assert result["platform"] == {"kind": CODE, "name": ""}
     assert "папку public" in files["llms.txt"]["howto"]
     first = result["advice"][0]

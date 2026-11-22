@@ -1,9 +1,11 @@
 const POLL_INTERVAL_MS = 3000;
 const ARCHIVE_NAME = "llms.zip";
-const MCP_FILE = "MCP-сервер"; // всегда архивом: к mcp.php нужна инструкция
 const COPIED_MS = 2000;
 const AI_COPY_LABEL = "Скопировать для нейросети"; // кнопка у совета (этап 9.4)
 const STATE_KEY = "llms-state"; // состояние страницы до закрытия вкладки (этап 10.1)
+const RUN_QUESTION = "run"; // «Где будет работать MCP-сервер?» — варианты зависят от ответа «Как сделан сайт» (этап 11)
+const PLATFORM_QUESTION = "platform";
+const AUTO_RUN = "auto";
 
 // Решения владельца 2026-11-19 (этап 10). Тексты про локальные адреса — те же, что в
 // validation.py, менять вместе.
@@ -15,6 +17,7 @@ const LOCAL_FILE =
   "Это путь к файлу на вашем компьютере. Сервис проверяет только опубликованные сайты — введите адрес сайта в интернете.";
 const MISSING_ANSWERS = "Ответьте на вопросы, отмеченные красным.";
 const STALE_NOTE = "Выбор изменился — сгенерируйте заново.";
+const NO_CONNECTION = "Не удалось связаться с сервисом. Проверьте интернет и попробуйте ещё раз.";
 
 const $ = (id) => document.getElementById(id);
 
@@ -25,6 +28,7 @@ const analyzeLoading = $("analyze-loading");
 const analyzeError = $("analyze-error");
 
 const result = $("result");
+const tabs = [$("tab-check"), $("tab-mcp")];
 const noAdvice = $("no-advice");
 const reportToggle = $("report-toggle");
 const adviceCount = $("advice-count");
@@ -34,6 +38,10 @@ const importantGroup = $("important-group");
 const importantList = $("important-list");
 const possibleGroup = $("possible-group");
 const possibleList = $("possible-list");
+const passedGroup = $("passed-group");
+const passedToggle = $("passed-toggle");
+const passedCount = $("passed-count");
+const passedList = $("passed-list");
 
 const generateForm = $("generate-form");
 const filesList = $("files");
@@ -47,7 +55,19 @@ const staleNote = $("stale-note");
 const instructionNote = $("instruction-note");
 const sitemapNote = $("sitemap-note");
 const emptyNote = $("empty-note");
+
+const mcpOffer = $("mcp-offer");
+const mcpWarning = $("mcp-warning");
+const wixGuide = $("wix-guide");
+const mcpGenerateForm = $("mcp-generate-form");
 const mcpForm = $("mcp-form");
+const mcpButton = $("mcp-generate");
+const mcpLoading = $("mcp-loading");
+const mcpError = $("mcp-error");
+const mcpDone = $("mcp-done");
+const mcpDownload = $("mcp-download");
+const mcpStale = $("mcp-stale");
+const mcpNote = $("mcp-note");
 
 let analysis = null; // ответ POST /analyze для текущего адреса
 let fileRows = []; // {box, status} для каждого файла
@@ -55,7 +75,11 @@ let chosen = []; // файлы, выбранные для текущей ген�
 let fileUrl = null;
 let mcpQuestions = []; // вопросы анкеты MCP из ответа анализа
 let currentTask = null; // номер идущей или готовой генерации
-let generatedSelection = null; // выбор (файлы и анкета), с которым запущена генерация
+let generatedSelection = null; // выбор файлов, с которым запущена генерация
+let mcpGenerated = null; // ответы анкеты, с которыми собран архив MCP (строкой)
+let mcpFileUrl = null;
+let mcpBusy = false;
+let tipCounter = 0;
 
 function setError(box, text) {
   box.hidden = !text;
@@ -84,11 +108,13 @@ function saveState() {
   const state = {
     url: input.value,
     analysis,
+    tab: tabs.findIndex((tab) => tab.getAttribute("aria-selected") === "true"),
     files: checkedFiles(),
     mcp: mcpAnswers(),
     task: currentTask,
     chosen,
     generatedSelection,
+    mcpGenerated,
   };
   try {
     sessionStorage.setItem(STATE_KEY, JSON.stringify(state));
@@ -152,8 +178,10 @@ function resetResult() {
   analysis = null;
   currentTask = null;
   generatedSelection = null;
+  mcpGenerated = null;
   result.hidden = true;
   setGenerating("idle");
+  setMcpState("idle");
   clearState();
 }
 
@@ -183,10 +211,11 @@ analyzeForm.addEventListener("submit", async (event) => {
     }
     analysis = data;
     showResult(data);
+    selectTab(0);
     saveState();
     reveal(result, "start");
   } catch {
-    setError(analyzeError, "Не удалось связаться с сервисом. Проверьте интернет и попробуйте ещё раз.");
+    setError(analyzeError, NO_CONNECTION);
     reveal(analyzeError, "center");
   } finally {
     setAnalyzing(false);
@@ -196,6 +225,32 @@ analyzeForm.addEventListener("submit", async (event) => {
 // Адрес поменяли — результат анализа относится к старому сайту.
 input.addEventListener("input", () => {
   if (analysis) resetResult();
+});
+
+// --- Вкладки «Проверка сайта» и «MCP-сервер» (этап 11.1) ---
+
+function selectTab(index, focus = false) {
+  tabs.forEach((tab, i) => {
+    const selected = i === index;
+    tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    $(tab.getAttribute("aria-controls")).hidden = !selected;
+  });
+  if (focus) tabs[index].focus();
+}
+
+tabs.forEach((tab, i) => {
+  tab.addEventListener("click", () => {
+    selectTab(i);
+    saveState();
+  });
+  tab.addEventListener("keydown", (event) => {
+    const moves = { ArrowRight: 1, ArrowLeft: -1, Home: -i, End: tabs.length - 1 - i };
+    if (!(event.key in moves)) return;
+    event.preventDefault();
+    selectTab((i + moves[event.key] + tabs.length) % tabs.length, true);
+    saveState();
+  });
 });
 
 // --- Отчёт с советами ---
@@ -225,7 +280,19 @@ function fillGroup(group, list, items, offset) {
   setExpanded(group.querySelector(".group-title"), list, true); // группа сначала развёрнута
 }
 
-function showReport(advice) {
+// «Что в порядке»: пройденные проверки и серым — что проверить не удалось (этап 11.2, свёрнут)
+function showPassed(passed, skipped) {
+  passedList.replaceChildren(
+    ...passed.map((text) => element("li", { className: "passed", textContent: text })),
+    ...skipped.map((text) => element("li", { className: "skipped", textContent: text })),
+  );
+  passedCount.textContent = `(${passed.length})`;
+  passedGroup.hidden = passed.length + skipped.length === 0;
+  setExpanded(passedToggle, passedList, false);
+}
+
+function showReport(data) {
+  const advice = data.advice;
   const important = advice.filter((item) => item.group === "important");
   const possible = advice.filter((item) => item.group !== "important");
   fillGroup(importantGroup, importantList, important, 0);
@@ -236,43 +303,55 @@ function showReport(advice) {
   reportToggle.hidden = !any;
   adviceCount.textContent = any ? `(${advice.length})` : "";
   setExpanded(reportToggle, adviceList, any); // отчёт сначала развёрнут
+  showPassed(data.passed || [], data.skipped || []);
 }
 
 reportToggle.addEventListener("click", () => setExpanded(reportToggle, adviceList, adviceList.hidden));
+passedToggle.addEventListener("click", () => setExpanded(passedToggle, passedList, passedList.hidden));
 for (const [group, list] of [[importantGroup, importantList], [possibleGroup, possibleList]]) {
   const button = group.querySelector(".group-title");
   button.addEventListener("click", () => setExpanded(button, list, list.hidden));
 }
 
-// --- Шаг 2: выбор файлов ---
+// --- Кнопка «?» с подсказкой: при наведении, фокусе и по нажатию (телефон) ---
 
 function closeTips(except) {
-  for (const tip of filesList.querySelectorAll(".info-wrap.open")) if (tip !== except) tip.classList.remove("open");
+  for (const tip of document.querySelectorAll(".info-wrap.open")) if (tip !== except) tip.classList.remove("open");
 }
 
-function fileRow(file, index) {
-  const box = element("input", { type: "checkbox", name: "files", value: file.name, checked: file.recommended });
-  const label = element("label", {}, [box, ` ${file.name}`]);
-
-  // Кнопка с пояснением: подсказка при наведении, фокусе и по нажатию (телефон).
-  const tipId = `about-${index}`;
-  const tip = element("span", { id: tipId, className: "tip", textContent: file.about });
+function infoButton(label, text) {
+  const tipId = `tip-${++tipCounter}`;
+  const tip = element("span", { id: tipId, className: "tip", textContent: text });
   tip.setAttribute("role", "tooltip");
   const info = element("button", { type: "button", className: "info", textContent: "?" });
-  info.setAttribute("aria-label", `Что такое ${file.name}`);
+  info.setAttribute("aria-label", label);
   info.setAttribute("aria-describedby", tipId);
-  const infoWrap = element("span", { className: "info-wrap" }, [info, tip]);
-  info.addEventListener("click", () => {
-    closeTips(infoWrap);
-    infoWrap.classList.toggle("open");
+  const wrap = element("span", { className: "info-wrap" }, [info, tip]);
+  info.addEventListener("click", (event) => {
+    event.preventDefault(); // «?» внутри подписи варианта не должен выбирать вариант
+    closeTips(wrap);
+    wrap.classList.toggle("open");
   });
-  const children = [label, infoWrap];
+  return wrap;
+}
+
+document.addEventListener("click", (event) => {
+  if (!event.target.closest(".info-wrap")) closeTips(null);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") closeTips(null);
+});
+
+// --- Шаг 2: выбор файлов ---
+
+function fileRow(file) {
+  const box = element("input", { type: "checkbox", name: "files", value: file.name, checked: file.recommended });
+  const label = element("label", {}, [box, ` ${file.name}`]);
+  const children = [label, infoButton(`Что такое ${file.name}`, file.about)];
   if (file.recommended) children.push(element("span", { className: "badge", textContent: "рекомендуем" }));
   const status = element("span", { className: "status" });
   children.push(status, element("div", { className: "reason", textContent: file.reason }));
-
   fileRows.push({ box, status });
-  if (file.name === MCP_FILE) box.addEventListener("change", () => (mcpForm.hidden = !box.checked));
   return element("li", {}, children);
 }
 
@@ -281,16 +360,14 @@ function checkedFiles() {
 }
 
 function showResult(data) {
-  showReport(data.advice);
+  showReport(data);
   fileRows = [];
   filesList.replaceChildren(...data.files.map(fileRow));
-  buildMcpForm(data.mcp);
-  const mcpRow = fileRows.find((row) => row.box.value === MCP_FILE);
-  mcpForm.hidden = !(mcpRow && mcpRow.box.checked);
+  buildMcpTab(data.mcp);
   result.hidden = false;
 }
 
-// --- Анкета MCP-сервера ---
+// --- Копирование ---
 
 // Запасной способ: через выделение текста. Нужен на странице по http и когда браузер
 // не даёт доступ к буферу обмена.
@@ -322,23 +399,57 @@ function copyButton(label, text) {
   return button;
 }
 
-function aiHint(form) {
-  return element("p", { className: "ai-note" }, [`${form.ai_note} `, copyButton(form.copy_button, form.ai_text)]);
+// --- Вкладка «MCP-сервер» ---
+
+function showOffer(form) {
+  const children = [form.reason, infoButton("Что такое MCP-сервер", form.about)];
+  if (form.recommended) children.push(element("span", { className: "badge", textContent: "рекомендуем" }));
+  mcpOffer.replaceChildren(...children);
+  mcpWarning.textContent = form.js_warning || "";
+  mcpWarning.hidden = !form.js_warning;
+}
+
+// Гайд по встроенному MCP Wix (ответ владельца 6) и пояснение, зачем свой сервер (ответ 15)
+function showWixGuide(guide) {
+  wixGuide.hidden = !guide;
+  if (!guide) {
+    wixGuide.replaceChildren();
+    return;
+  }
+  const [lead, url] = guide.help.split(/(https?:\/\/\S+)$/);
+  wixGuide.replaceChildren(
+    element("p", { textContent: guide.intro }),
+    element("ol", {}, guide.steps.map((step) => element("li", { textContent: step }))),
+    element("p", {}, [lead, element("a", { href: url, textContent: url, target: "_blank", rel: "noopener" })]),
+    element("p", { className: "own", textContent: guide.own }),
+  );
+}
+
+function optionLabel(question, option, fixed) {
+  const [value, text, hint] = option;
+  const box = element("input", { type: question.type, name: `mcp-${question.id}`, value, disabled: fixed });
+  if (fixed) box.dataset.fixed = "1";
+  const parts = [box, ` ${text}`];
+  if (fixed) parts.push(element("span", { className: "muted", textContent: ` — ${question.always_note}` }));
+  if (hint) parts.push(infoButton(`Подсказка: ${text}`, hint));
+  const label = element("label", { className: "option" }, parts);
+  label.dataset.value = value;
+  return label;
 }
 
 function questionBlock(form, question) {
   const given = form.prefill[question.id];
   const always = question.always || [];
-  const options = question.options.map(([value, text]) => {
-    const fixed = always.includes(value);
-    const checked = question.type === "radio" ? given === value : fixed || (Array.isArray(given) && given.includes(value));
-    const box = element("input", { type: question.type, name: `mcp-${question.id}`, value, checked, disabled: fixed });
-    if (fixed) box.dataset.fixed = "1";
-    const label = [box, ` ${text}`];
-    if (fixed) label.push(element("span", { className: "muted", textContent: ` — ${question.always_note}` }));
-    return element("label", { className: "option" }, label);
+  const options = question.options.map((option) => {
+    const fixed = always.includes(option[0]);
+    const label = optionLabel(question, option, fixed);
+    const box = label.querySelector("input");
+    box.checked = question.type === "radio" ? given === option[0] : fixed || (Array.isArray(given) && given.includes(option[0]));
+    return label;
   });
-  const children = [element("legend", { textContent: question.text }), ...options];
+  const legend = element("legend", { textContent: question.text });
+  if (question.hint) legend.append(infoButton(`Подсказка: ${question.text}`, question.hint));
+  const children = [legend, ...options];
   if (question.other) {
     children.push(element("label", { className: "option", textContent: question.other }));
     children.push(element("textarea", { name: `mcp-${question.id}-other`, rows: 3, maxLength: 500 }));
@@ -352,6 +463,10 @@ function questionBlocks() {
   return [...mcpForm.querySelectorAll(".question")];
 }
 
+function blockOf(id) {
+  return mcpForm.querySelector(`.question[data-id="${id}"]`);
+}
+
 function mcpAnswers() {
   const answers = {};
   for (const block of questionBlocks()) {
@@ -359,7 +474,7 @@ function mcpAnswers() {
     const id = block.dataset.id;
     const boxes = [...block.querySelectorAll(`input[name="mcp-${id}"]`)];
     if (boxes[0].type === "radio") {
-      const picked = boxes.find((box) => box.checked);
+      const picked = boxes.find((box) => box.checked && !box.closest(".option").hidden);
       if (picked) answers[id] = picked.value;
     } else {
       answers[id] = boxes.filter((box) => box.checked).map((box) => box.value);
@@ -382,16 +497,46 @@ function applyMcpAnswers(answers) {
     const other = block.querySelector("textarea");
     if (other) other.value = answers[`${id}_other`] || "";
   }
-  updateShown(mcpQuestions);
+  updateShown();
+}
+
+// «Где будет работать MCP-сервер?»: только способы, подходящие ответу «Как сделан сайт», первый —
+// «проще всего»; пока на тот вопрос нет ответа, вопрос скрыт (этап 11, ответ 9).
+function updateRunOptions(question) {
+  const block = blockOf(RUN_QUESTION);
+  const platform = (blockOf(PLATFORM_QUESTION).querySelector("input:checked") || {}).value;
+  const allowed = platform ? question.by_platform[platform] : null;
+  block.hidden = !allowed;
+  if (!allowed) return;
+  const labels = [...block.querySelectorAll(".option")];
+  for (const label of labels) {
+    const value = label.dataset.value;
+    label.hidden = value !== AUTO_RUN && !allowed.includes(value);
+    label.querySelector(".simplest")?.remove();
+    if (value === allowed[0]) {
+      const badge = element("span", { className: "badge simplest", textContent: question.simplest });
+      const hint = label.querySelector(".info-wrap");
+      if (hint) hint.before(badge);
+      else label.append(badge);
+    }
+  }
+  // порядок — как в списке способов для этой платформы, «Не знаю» — в конце
+  const order = [...allowed, AUTO_RUN];
+  labels.sort((a, b) => order.indexOf(a.dataset.value) - order.indexOf(b.dataset.value));
+  block.append(...labels);
+  const picked = block.querySelector("input:checked");
+  if (!picked || picked.closest(".option").hidden) {
+    for (const box of block.querySelectorAll("input")) box.checked = box.value === allowed[0];
+  }
 }
 
 // Вопрос с show_if виден, только если в другом вопросе отмечен один из нужных ответов.
-function updateShown(questions) {
-  const answers = mcpAnswers();
-  for (const question of questions) {
+function updateShown() {
+  for (const question of mcpQuestions) {
+    if (question.id === RUN_QUESTION) updateRunOptions(question);
     if (!question.show_if) continue;
-    const block = mcpForm.querySelector(`.question[data-id="${question.id}"]`);
-    block.hidden = !Object.entries(question.show_if).every(([other, values]) => {
+    const answers = mcpAnswers();
+    blockOf(question.id).hidden = !Object.entries(question.show_if).every(([other, values]) => {
       const given = answers[other];
       return Array.isArray(given) && given.some((value) => values.includes(value));
     });
@@ -403,39 +548,117 @@ function updateShown(questions) {
 function markMissing() {
   const missing = [];
   for (const question of mcpQuestions) {
-    const block = mcpForm.querySelector(`.question[data-id="${question.id}"]`);
+    const block = blockOf(question.id);
     const needed = !block.hidden && (question.type === "radio" || question.required === true);
-    const empty = needed && ![...block.querySelectorAll("input")].some((box) => box.checked);
+    const empty = needed && ![...block.querySelectorAll("input")].some((box) => box.checked && !box.closest(".option").hidden);
     block.classList.toggle("missing", empty);
     if (empty) missing.push(block);
   }
   return missing;
 }
 
-function buildMcpForm(form) {
+function buildMcpTab(form) {
   mcpQuestions = form.questions;
+  showOffer(form);
+  showWixGuide(form.wix);
   // Одна кнопка на всю анкету: все вопросы с вариантами — текстом для своей нейросети
-  mcpForm.replaceChildren(aiHint(form), ...form.questions.map((question) => questionBlock(form, question)));
-  mcpForm.onchange = () => {
-    updateShown(form.questions);
-    if (mcpForm.querySelector(".missing")) markMissing(); // ответили — рамка уходит
-  };
-  updateShown(form.questions);
+  const aiHint = element("p", { className: "ai-note" }, [`${form.ai_note} `, copyButton(form.copy_button, form.ai_text)]);
+  mcpForm.replaceChildren(aiHint, ...form.questions.map((question) => questionBlock(form, question)));
+  updateShown();
+  setMcpState("idle");
 }
 
-document.addEventListener("click", (event) => {
-  if (!event.target.closest(".info-wrap")) closeTips(null);
+mcpGenerateForm.addEventListener("change", () => {
+  updateShown();
+  if (mcpForm.querySelector(".missing")) markMissing(); // ответили — рамка уходит
+  updateMcpStale();
+  saveState();
 });
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") closeTips(null);
+mcpGenerateForm.addEventListener("input", () => {
+  updateMcpStale();
+  saveState();
 });
 
-// --- Генерация ---
+// --- Генерация MCP-сервера: архив сразу в ответе, попытки не тратит (этап 11.1.2) ---
 
-// Что выбрано сейчас: файлы и, если выбран MCP, ответы анкеты.
+function mcpSelection() {
+  return JSON.stringify(mcpAnswers());
+}
+
+function updateMcpStale() {
+  const stale = !mcpDone.hidden && mcpGenerated !== null && mcpSelection() !== mcpGenerated;
+  mcpStale.hidden = !stale;
+  mcpStale.textContent = stale ? STALE_NOTE : "";
+}
+
+// state: "idle" | "loading" | "error" | "done"
+function setMcpState(state, text) {
+  mcpBusy = state === "loading";
+  mcpLoading.hidden = !mcpBusy;
+  mcpButton.disabled = mcpBusy;
+  mcpDone.hidden = state !== "done";
+  setError(mcpError, state === "error" ? text : "");
+  updateMcpStale();
+  if (state === "error") reveal(mcpError, "center");
+}
+
+async function requestMcp(answers, quiet = false) {
+  setMcpState("loading");
+  try {
+    const response = await fetch("/generate-mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: analysis.url,
+        mcp: answers,
+        platform: analysis.platform, // для заготовок «внутри проекта»
+        js_only: Boolean(analysis.mcp.js_warning),
+      }),
+    });
+    if (!response.ok) {
+      let data = null;
+      try {
+        data = await response.json();
+      } catch {
+        // не JSON
+      }
+      mcpGenerated = null;
+      setMcpState(quiet ? "idle" : "error", errorText(data));
+      return;
+    }
+    const name = (/filename="([^"]+)"/.exec(response.headers.get("content-disposition") || "") || [])[1] || "mcp-server.zip";
+    if (mcpFileUrl) URL.revokeObjectURL(mcpFileUrl);
+    mcpFileUrl = URL.createObjectURL(await response.blob());
+    mcpDownload.href = mcpFileUrl;
+    mcpDownload.download = name;
+    mcpNote.textContent = name.startsWith("site-mcp") ? analysis.mcp.plugin_note : analysis.mcp.archive_note;
+    mcpGenerated = JSON.stringify(answers);
+    setMcpState("done");
+    saveState();
+    if (!quiet) reveal(mcpDone, "center");
+  } catch {
+    mcpGenerated = null;
+    setMcpState(quiet ? "idle" : "error", NO_CONNECTION);
+  }
+}
+
+mcpGenerateForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!analysis || mcpBusy) return;
+  const missing = markMissing();
+  if (missing.length) {
+    setMcpState("error", MISSING_ANSWERS);
+    reveal(missing[0], "center");
+    return;
+  }
+  requestMcp(mcpAnswers());
+});
+
+// --- Генерация файлов ---
+
+// Что выбрано сейчас: файлы.
 function selection() {
-  const files = checkedFiles();
-  return JSON.stringify({ files, mcp: files.includes(MCP_FILE) ? mcpAnswers() : null });
+  return JSON.stringify({ files: checkedFiles() });
 }
 
 // Выбор поменяли после генерации — результат остаётся, но с припиской (решение владельца 4-B).
@@ -446,10 +669,6 @@ function updateStale() {
 }
 
 generateForm.addEventListener("change", () => {
-  updateStale();
-  saveState();
-});
-generateForm.addEventListener("input", () => {
   updateStale();
   saveState();
 });
@@ -469,9 +688,6 @@ function setGenerating(state, text) {
   analyzeButton.disabled = busy;
   input.disabled = busy;
   for (const row of fileRows) row.box.disabled = busy;
-  for (const field of mcpForm.querySelectorAll("input, textarea")) {
-    field.disabled = busy || field.dataset.fixed === "1"; // «не показываем никогда» не снимается
-  }
   if (state === "loading") setFileStatus("генерируется");
   else if (state === "done") setFileStatus("сгенерирован");
   else setFileStatus("");
@@ -482,7 +698,7 @@ function setGenerating(state, text) {
 // partialPages — сколько страниц в неполной карте сайта (заголовок X-Sitemap-Partial), иначе null;
 // almostEmpty — файлы почти пустые, текст сайта рисуют скрипты (заголовок X-Almost-Empty)
 function offerFile(blob, partialPages, almostEmpty) {
-  const isArchive = chosen.length > 1 || chosen.includes(MCP_FILE);
+  const isArchive = chosen.length > 1;
   if (fileUrl) URL.revokeObjectURL(fileUrl);
   fileUrl = URL.createObjectURL(blob);
   downloadLink.href = fileUrl;
@@ -546,14 +762,6 @@ generateForm.addEventListener("submit", async (event) => {
     setGenerating("error", "Выберите, что сгенерировать.");
     return;
   }
-  if (files.includes(MCP_FILE)) {
-    const missing = markMissing();
-    if (missing.length) {
-      setGenerating("error", MISSING_ANSWERS);
-      reveal(missing[0], "center");
-      return;
-    }
-  }
 
   chosen = files;
   generatedSelection = selection();
@@ -568,7 +776,6 @@ generateForm.addEventListener("submit", async (event) => {
         url: analysis.url,
         files,
         platform: analysis.platform, // от неё зависит инструкция в архиве (этап 9.3)
-        ...(files.includes(MCP_FILE) ? { mcp: mcpAnswers() } : {}),
       }),
     });
     const data = await response.json();
@@ -580,7 +787,7 @@ generateForm.addEventListener("submit", async (event) => {
     saveState();
     setTimeout(() => poll(data.task_id), POLL_INTERVAL_MS);
   } catch {
-    failGeneration("Не удалось связаться с сервисом. Проверьте интернет и попробуйте ещё раз.");
+    failGeneration(NO_CONNECTION);
   }
 });
 
@@ -593,8 +800,8 @@ function restore() {
     input.value = state.url;
     analysis = state.analysis;
     showResult(analysis);
+    selectTab(state.tab === 1 ? 1 : 0);
     for (const row of fileRows) row.box.checked = state.files.includes(row.box.value);
-    mcpForm.hidden = !state.files.includes(MCP_FILE);
     applyMcpAnswers(state.mcp || {});
     if (state.task) {
       chosen = state.chosen || [];
@@ -603,6 +810,8 @@ function restore() {
       setGenerating("loading");
       poll(state.task); // идёт — ждём дальше; готова — сразу берём файл; удалена — покажем ошибку
     }
+    // Архив MCP на сервере не хранится — собираем заново с теми же ответами (это мгновенно)
+    if (state.mcpGenerated) requestMcp(JSON.parse(state.mcpGenerated), true);
   } catch {
     // сохранённое не подошло (например, от старой версии страницы) — начинаем с чистой страницы
     clearState();

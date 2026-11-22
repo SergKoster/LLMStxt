@@ -174,6 +174,18 @@ platform.claude.com (проверено 17.11).
 
 php.testsparker.com - устаревшая версия php
 
+## 9. Этап 11: вкладка MCP и «Что в порядке» (2026-11-22)
+
+| Сайт | Платформа | Пометка MCP | Подставлено в анкету | Что проверено |
+|---|---|---|---|---|
+| priisk.pro | не знаем | «скорее всего, не нужен» | — | «Что в порядке (10)» + 2 серых; Node-сервер, `mcp.php` на другом хостинге — протокол, чтение страниц |
+| ma.tt | WordPress | рекомендуем (статьи) | WordPress, плагин | `mcp.php` (wpapi) на другом хостинге и Cloudflare — записи и страницы через API WordPress |
+| structure-lab.tilda.ws | Тильда | «скорее всего, не нужен» | конструктор, Cloudflare | Cloudflare (`wrangler dev`) — поиск находит страницу за несколько вызовов |
+| www.izzywheels.com | Wix | «уже есть MCP-сервер от Wix» | Wix, Cloudflare | гайд по встроенному MCP (`/_api/mcp` отвечает), предупреждение о скриптах |
+| florist-storefront-4407484d.lovable.app | Lovable | «Не смогли разобрать сайт» | «Делаю сам», Cloudflare, нейросеть — да | архив: worker.js + заготовка Supabase + ПРОМПТЫ.txt, предупреждение о скриптах |
+| woocommerce.com | WordPress + WooCommerce | — | — | товары с ценой и наличием через Store API (JS и PHP) |
+| WordPress 6 в Docker | WordPress | — | — | плагин загружен через админку, `/?site-mcp` и `/mcp`, рядом `mcp.php` — сайт не падает |
+
 ### Тестовый сайт «со всеми проблемами» (2026-11-18)
 
 `tests/demo_site.py` — сайт, который собирается в тестах и поднимается на этом компьютере

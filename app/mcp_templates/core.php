@@ -146,6 +146,9 @@ function mcp_path_hidden($path, $config)
     $path = '/' . ltrim(strtolower(rawurldecode((string)$path)), '/');
     $always = array('/wp-admin', '/wp-login', '/cart', '/checkout', '/korzina', '/admin', '/administrator', '/bitrix/admin');
     $account = array('/my-account', '/account', '/lk', '/cabinet', '/kabinet', '/login', '/profile', '/signin', '/user');
+    if (isset($config['source']) && $config['source'] === 'wpapi') {
+        $always[] = '/my-account'; // кабинет WooCommerce — как у mcp.php в папке WordPress
+    }
     $prefixes = array_merge($always, empty($config['hide_account']) ? array() : $account);
     foreach ($config['hidden_paths'] as $hidden) {
         $prefixes[] = strtolower($hidden);
@@ -343,8 +346,9 @@ function mcp_main($config)
         header('Allow: POST');
         header('Content-Type: text/plain; charset=utf-8');
         $problem = mcp_site_problem();
+        // Самопроверка (этап 11.4.3): не только «на месте», но и читает ли сайт
         echo $problem === null
-            ? "MCP-сервер сайта работает. Подключите этот адрес в ИИ-ассистенте.\n"
+            ? mcp_site_selfcheck($config) . "\n"
             : "MCP-сервер не работает: " . $problem . "\n";
         exit;
     }
@@ -439,4 +443,6 @@ function mcp_main($config)
     mcp_send(200, array('jsonrpc' => '2.0', 'id' => $id, 'result' => $result));
 }
 
-mcp_main($MCP_CONFIG);
+if (!defined('MCP_AS_PLUGIN')) { // в плагине WordPress сервер запускается по адресу /mcp (plugin_boot.php)
+    mcp_main($MCP_CONFIG);
+}

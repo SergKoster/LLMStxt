@@ -142,15 +142,23 @@ def _headers(message) -> dict[str, str]:
 
 
 def fetch(
-    url: str, user_agent: str = USER_AGENT, timeout: float | None = None, max_bytes: int = MAX_BODY_BYTES
+    url: str,
+    user_agent: str = USER_AGENT,
+    timeout: float | None = None,
+    max_bytes: int = MAX_BODY_BYTES,
+    json_body: bytes | None = None,
 ) -> Response:
-    """GET-запрос. Любой HTTP-ответ (и 403, и 500) возвращается; без ответа — NoAnswer/Unusable.
+    """GET-запрос (с json_body — POST с JSON). Любой HTTP-ответ (и 403, и 500) возвращается;
+    без ответа — NoAnswer/Unusable.
 
     Тело читается не больше max_bytes — остальное не скачиваем. На всё тело — не дольше
     timeout секунд в сумме: таймаут сокета считается на каждый кусок, и сайт, который отдаёт
     ответ по байту, иначе держал бы запрос часами.
     """
-    request = urllib.request.Request(url, headers={"User-Agent": user_agent})
+    headers = {"User-Agent": user_agent}
+    if json_body is not None:
+        headers.update({"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+    request = urllib.request.Request(url, data=json_body, headers=headers)
     timeout = timeout or config.REQUEST_TIMEOUT_SECONDS
     try:
         with _opener.open(request, timeout=timeout) as resp:

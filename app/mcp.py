@@ -1,15 +1,25 @@
-"""Генератор MCP-сервера для сайта (этап 8, docs/TASKS.md).
+"""Генератор MCP-сервера для сайта (этап 8, переделан в этапе 11 — docs/TASKS.md).
 
-MCP-сервер — один PHP-файл на хостинге пользователя: ИИ-ассистенты (ChatGPT, Claude…) берут
-через него свежие данные сайта, только чтение. Здесь — всё, что не ходит в сеть:
-признаки «нужен ли MCP» по уже скачанным страницам, анкета, проверка ответов, выбор шаблона,
-сборка mcp.php, промпты для нейросети пользователя и текст инструкции.
+MCP-сервер — небольшая программа: ИИ-ассистенты (ChatGPT, Claude…) берут через неё свежие данные
+сайта, только чтение. Её не обязательно класть на сайт — она может работать отдельно и сама
+читать сайт по сети. Способы запуска (решение владельца 2026-11-21, ответ 16 этапа 11 — только
+те, где сервер уверенно работает по нашей инструкции):
+  plugin        — плагин WordPress (данные из базы WordPress);
+  hosting       — mcp.php на хостинге сайта (WordPress — из базы, остальные — по страницам);
+  other_hosting — mcp.php на другом PHP-хостинге (WordPress — через его API, остальные — по страницам);
+  cloudflare    — worker.js в Cloudflare Workers (так же: API WordPress или страницы);
+  node          — mcp.mjs на своём сервере с Node.js.
+Сайту на Wix — гайд по встроенному MCP Wix; свой сервер тоже можно сделать (ответ 15).
 
-Тексты — черновики агента; владелец отдельно их не утверждает, скажет при тесте (2026-11-18).
+Здесь — всё, что не ходит в сеть: признаки «нужен ли MCP», анкета, проверка ответов, выбор
+способа, сборка файлов, промпты для нейросети пользователя и текст инструкции.
+Тексты — черновики агента; владелец правит при тесте (2026-11-18, 2026-11-21).
 """
 
+import io
 import json
 import re
+import zipfile
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -19,11 +29,18 @@ from app import config, site_checks
 
 TEMPLATES_DIR = Path(__file__).parent / "mcp_templates"
 PHP_FILE = "mcp.php"
+WORKER_FILE = "worker.js"
+NODE_FILE = "mcp.mjs"
+PLUGIN_SLUG = "site-mcp"  # папка плагина WordPress и имя архива
 PROMPTS_FILE = "ПРОМПТЫ.txt"
-SERVER_VERSION = "1.0.0"
-RATE_LIMIT_PER_MINUTE = 60  # запросов к mcp.php с одного IP в минуту (решил агент)
-MAX_OTHER_CHARS = 500  # поле «Другое» в вопросе 6
+PROJECT_DIR = "для-нейросети"  # заготовки «внутри проекта» для ветки с нейросетью
+ARCHIVE_NAME = "mcp-server.zip"
+PLUGIN_ARCHIVE_NAME = f"{PLUGIN_SLUG}.zip"
+SERVER_VERSION = "1.1.0"
+RATE_LIMIT_PER_MINUTE = 60  # запросов к серверу с одного IP в минуту (решил агент)
+MAX_OTHER_CHARS = 500  # поле «Другое» в вопросе «Что показывать нельзя»
 MAX_OTHER_LINES = 20
+WIX_HELP_URL = "https://support.wix.com/en/article/ai-tools-connecting-wix-sites-to-ai-platforms"
 
 # --- Признаки сайта ---
 
@@ -58,6 +75,8 @@ class Signals:
     faq: bool = False
     account: bool = False
     js_only: bool = False  # текст и ссылки рисуют скрипты: признаки выше мы не видим (этап 9.2)
+    code: bool = False  # сайт на своём коде (Lovable, Vercel, Netlify…) — site_checks.detect_platform
+    wix_mcp: str = ""  # адрес встроенного MCP Wix, если он ответил при анализе (этап 11.5.4)
 
 
 def _host(url: str) -> str:
@@ -120,18 +139,53 @@ def site_signals(pages: list[site_checks.Page], main_body: bytes) -> Signals:
     return signals
 
 
-# --- Пункт в списке файлов ---
+# --- Встроенный MCP Wix (этап 11.3.1: проверен вживую на izzywheels.com 2026-11-22) ---
+
+WIX_MCP_PROBE = json.dumps({
+    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+    "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "llms-check", "version": "1"}},
+}).encode()
+
+
+def wix_mcp_url(main_url: str) -> str:
+    """Адрес встроенного MCP сайта на Wix: сайт/_api/mcp. У бесплатных сайтов адрес сайта — с папкой
+    (имя.wixsite.com/сайт), тогда и MCP — в этой папке."""
+    parsed = urlparse(main_url)
+    base = f"{parsed.scheme}://{parsed.netloc}/"
+    if (parsed.hostname or "").lower().endswith(".wixsite.com"):
+        first = [part for part in parsed.path.split("/") if part][:1]
+        if first:
+            base += first[0] + "/"
+    return base + "_api/mcp"
+
+
+def is_mcp_answer(status: int, body: bytes) -> bool:
+    """Ответ на initialize похож на настоящий MCP-сервер."""
+    if status != 200:
+        return False
+    text = body.decode("utf-8", errors="ignore")
+    if not text.lstrip().startswith("{"):  # ответ потоком: строки «data: {…}»
+        text = "\n".join(line[5:] for line in text.splitlines() if line.startswith("data:"))
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    result = data.get("result") if isinstance(data, dict) else None
+    return isinstance(result, dict) and isinstance(result.get("protocolVersion"), str)
+
+
+# --- Пометка во вкладке «MCP-сервер» ---
 
 NOT_NEEDED = "Вашему сайту, скорее всего, не нужен: ассистенту нечего на нём искать — нет каталога, статей или записи."
-ON_CONSTRUCTOR = "Сайт сделан на {name}: туда нельзя загрузить свою программу, поэтому MCP-сервер поставить не получится."
 FOUND = "Нашли на сайте {what}: ассистентам будет что искать."
 JS_ONLY = "Не смогли разобрать сайт: текст рисуют скрипты."  # решение владельца 2026-11-19
+WIX_HAS_MCP = "У вашего сайта уже есть MCP-сервер от Wix — ниже написано, как его подключить."
 
 
 def offer(signals: Signals) -> tuple[bool, str]:
     """(рекомендуем ли, строка-причина)."""
-    if signals.platform == "constructor":
-        return False, ON_CONSTRUCTOR.format(name=signals.constructor)
+    if signals.wix_mcp:
+        return False, WIX_HAS_MCP
     if signals.js_only:
         return False, JS_ONLY
     found = []
@@ -156,12 +210,36 @@ AI_INTRO = (
     "вариант ответа и коротко объясни почему. Если по проекту не понять — так и напиши."
 )
 AI_SKIP = {"ai"}  # «делаете сайт с нейросетью?» самой нейросети не задаём
+SIMPLEST = "проще всего"  # пометка у первого способа в вопросе «Где будет работать»
+JS_WARNING = (
+    "Текст вашего сайта рисуют скрипты, поэтому сервер, который читает страницы, почти ничего не найдёт. "
+    "Сначала включите предварительную отрисовку — совет «ИИ-ассистенты не видят текст сайта» на вкладке "
+    "«Проверка сайта»."
+)
 
+PLUGIN, HOSTING, OTHER_HOSTING, CLOUDFLARE, NODE, AUTO = "plugin", "hosting", "other_hosting", "cloudflare", "node", "auto"
+METHODS = (PLUGIN, HOSTING, OTHER_HOSTING, CLOUDFLARE, NODE)
+# Какие способы видит пользователь — по ответу «Как сделан сайт» (первый — «проще всего»; ответ 9)
+RUN_BY_PLATFORM = {
+    "wordpress": [PLUGIN, HOSTING, CLOUDFLARE],
+    "wix": [CLOUDFLARE, OTHER_HOSTING],
+    "constructor": [CLOUDFLARE, OTHER_HOSTING],
+    "programmer": [HOSTING, CLOUDFLARE, OTHER_HOSTING, NODE],
+    "self": [CLOUDFLARE, HOSTING, OTHER_HOSTING, NODE],
+    "unknown": [HOSTING, CLOUDFLARE, OTHER_HOSTING],
+}
+
+# Черновик агента (docs/TASKS.md, этап 11), владелец правит при тесте. Вариант — [значение, текст]
+# или [значение, текст, подсказка «?»]; у вопроса подсказка — в "hint".
 QUESTIONS = [
     # Первым — по решению владельца 2026-11-19 (этап 10.7)
     {
         "id": "ai",
-        "text": "Вы делаете или правите сайт с помощью нейросети (ChatGPT, Claude, Cursor…)?",
+        "text": "Вы делаете или правите сайт с помощью нейросети (ChatGPT, Claude, Cursor, Lovable…)?",
+        "hint": (
+            "Ответьте «Да», если сайт собран в Lovable, Bolt и т. п. или вы просите нейросеть менять его код. "
+            "Тогда дадим готовые сообщения для неё."
+        ),
         "type": "radio",
         "options": [["yes", "Да"], ["no", "Нет"]],
     },
@@ -170,22 +248,44 @@ QUESTIONS = [
         "text": "Как сделан ваш сайт?",
         "type": "radio",
         "options": [
-            ["wordpress", "WordPress"],
-            ["constructor", "На конструкторе (Tilda, Wix и т. п.)"],
+            ["wordpress", "WordPress", "Если вход в управление сайтом — по адресу вашсайт/wp-admin, это WordPress."],
+            ["wix", "Wix"],
+            ["constructor", "Тильда или другой конструктор", "Конструктор — сервис, где сайт собирают из готовых блоков в браузере, без кода."],
             ["programmer", "Делал программист"],
             ["self", "Делаю сам"],  # про нейросеть — первый вопрос (этап 10.7)
             ["unknown", "Не знаю"],
         ],
     },
     {
-        "id": "upload",
-        "text": "Можете ли вы загружать файлы на хостинг (по FTP или через файловый менеджер в панели хостинга)?",
+        "id": "run",
+        "text": "Где будет работать MCP-сервер?",
+        "hint": (
+            "MCP-сервер — небольшая программа. Её не обязательно класть на сайт: она может работать отдельно "
+            "и сама читать ваш сайт."
+        ),
         "type": "radio",
-        "options": [["yes", "Да"], ["no", "Нет"], ["unknown", "Не знаю"]],
+        "options": [
+            [PLUGIN, "Плагином WordPress — ставится в админке сайта",
+             "Скачаете архив и загрузите его в админке: Плагины → Добавить новый → Загрузить плагин. Ничего больше настраивать не нужно."],
+            [HOSTING, "Файлом на хостинге сайта",
+             "Хостинг — компания, на компьютере которой лежит сайт (Beget, Timeweb, REG.RU…). Файл загружается через "
+             "панель хостинга, в ту же папку, где лежит сайт."],
+            [OTHER_HOSTING, "Файлом на другом хостинге",
+             "Если у вас есть хостинг для другого сайта, сервер может работать там и читать этот сайт по сети."],
+            [CLOUDFLARE, "Бесплатно в Cloudflare — свой хостинг не нужен",
+             "Cloudflare — бесплатный сервис, где можно запустить небольшую программу. Нужна только регистрация, "
+             "код вставляется прямо в браузере."],
+            [NODE, "На своём сервере (Node.js)",
+             "Для тех, у кого есть свой сервер (VPS) и кто умеет запускать на нём программы."],
+            [AUTO, "Не знаю — выберите за меня"],
+        ],
+        "by_platform": RUN_BY_PLATFORM,
+        "simplest": SIMPLEST,
     },
     {
         "id": "topics",
-        "text": "О чём ассистент должен уметь рассказывать клиентам?",
+        "text": "Что ассистент должен уметь рассказывать вашим клиентам?",
+        "hint": "Когда человек спросит ChatGPT или Claude о вашем сайте, ассистент возьмёт ответ отсюда.",
         "type": "checkbox",
         "required": True,  # хотя бы одна галочка (страница подсвечивает, если нет — этап 10.7)
         "options": [
@@ -200,12 +300,12 @@ QUESTIONS = [
     },
     {
         "id": "storage",
-        "text": "Где хранятся товары, услуги или расписание?",
+        "text": "Где вы меняете товары, услуги или расписание?",
         "type": "radio",
         "show_if": {"topics": ["services", "products", "booking"]},
         "options": [
-            ["pages", "Прямо на страницах сайта"],
-            ["admin", "В админке сайта"],
+            ["pages", "Прямо в тексте страниц"],
+            ["admin", "В админке сайта", "Админка — закрытая часть сайта, где вы добавляете товары, записи и цены."],
             ["external", "В отдельной программе (1С, YCLIENTS, МойСклад, Google-таблица)"],
             ["unknown", "Не знаю"],
         ],
@@ -213,12 +313,17 @@ QUESTIONS = [
     {
         "id": "actions",
         "text": "Должен ли ассистент что-то делать за клиента: оставить заявку, записать, оформить заказ?",
+        "hint": (
+            "Готовый сервер умеет только рассказывать. Чтобы ассистент записывал или принимал заказы, дадим "
+            "заготовку и сообщения для нейросети — это сложнее и требует проверки."
+        ),
         "type": "radio",
         "options": [["yes", "Да"], ["no", "Нет"]],
     },
     {
         "id": "hidden",
         "text": "Что ассистенту показывать нельзя?",
+        "hint": "Ассистент и так видит только опубликованное. Здесь можно закрыть ещё и отдельные разделы.",
         "type": "checkbox",
         "options": [
             ["account", "Личный кабинет"],
@@ -237,10 +342,18 @@ _QUESTION = {q["id"]: q for q in QUESTIONS}
 def prefill(signals: Signals) -> dict:
     """Ответы, которые подставляем по найденному: пользователь только подтверждает."""
     answers: dict = {}
-    if signals.platform:
-        answers["platform"] = signals.platform
-    if signals.platform == "constructor":
-        answers["upload"] = "no"
+    if signals.platform == "wordpress":
+        answers["platform"] = "wordpress"
+    elif signals.constructor == "Wix":
+        answers["platform"] = "wix"
+    elif signals.platform == "constructor":
+        answers["platform"] = "constructor"
+    elif signals.code:
+        answers["platform"] = "self"  # Lovable, Vercel и т. п.: сайт на своём коде
+    if "platform" in answers:
+        answers["run"] = RUN_BY_PLATFORM[answers["platform"]][0]  # «проще всего»
+    if signals.code:
+        answers["ai"] = "yes"
     topics = [
         name
         for name, found in (
@@ -263,6 +376,10 @@ def prefill(signals: Signals) -> dict:
     return answers
 
 
+def _option_texts(question: dict) -> list[str]:
+    return [option[1] for option in question["options"] if option[0] != AUTO]
+
+
 def ai_questions_text() -> str:
     """Все вопросы анкеты с вариантами — одним текстом, чтобы отправить своей нейросети."""
     parts = [AI_INTRO]
@@ -273,33 +390,72 @@ def ai_questions_text() -> str:
         number += 1
         how = "один вариант" if question["type"] == "radio" else "можно несколько"
         lines = [f"{number}. {question['text']} ({how})"]
-        lines += [f"- {text}" for _, text in question["options"]]
+        lines += [f"- {text}" for text in _option_texts(question)]
         if question.get("other"):
             lines.append("- Ещё перечисли адреса страниц или разделов, которые нельзя показывать.")
         parts.append("\n".join(lines))
     return "\n\n".join(parts)
 
 
-def form(signals: Signals) -> dict:
-    """Анкета для страницы: вопросы, подставленные ответы и подписи."""
+WIX_INTRO = "У каждого сайта на Wix уже есть MCP-сервер — его сделал сам Wix, включать ничего не нужно."
+WIX_OWN = (
+    "Если нужен свой сервер. Встроенный сервер Wix показывает ассистенту всё опубликованное на сайте, и "
+    "настроить это нельзя. Свой сервер показывает только то, что вы выберете в вопросах ниже, — например, "
+    "без цен или без отдельных разделов."
+)
+CONNECT_STEPS = [
+    "ChatGPT: в настройках откройте раздел приложений или коннекторов и добавьте свой по этому адресу "
+    "(нужен платный тариф).",
+    "Claude: в настройках откройте «Коннекторы» и добавьте свой коннектор по этому адресу.",
+]
+
+
+def wix_guide(mcp_url: str) -> dict:
+    """Гайд по встроенному MCP Wix для вкладки (ответ владельца 6: не просто «уже есть»)."""
     return {
+        "intro": WIX_INTRO,
+        "address": mcp_url,
+        "steps": [
+            f"Адрес сервера вашего сайта: {mcp_url}",
+            "Подключите его в ассистенте. " + " ".join(CONNECT_STEPS),
+            "Проверьте: спросите ассистента о вашем сайте — например, «какие товары есть на сайте …?». "
+            "Ассистент должен ответить по данным сайта.",
+        ],
+        "help": f"Подробнее — в справке Wix: {WIX_HELP_URL}",
+        "own": WIX_OWN,
+    }
+
+
+def form(signals: Signals) -> dict:
+    """Всё для вкладки «MCP-сервер»: пометка, анкета с подставленными ответами, подписи."""
+    recommended, reason = offer(signals)
+    return {
+        "recommended": recommended,
+        "reason": reason,
+        "about": config.FILE_ABOUT[config.MCP_FILE],
         "questions": QUESTIONS,
         "prefill": prefill(signals),
         "ai_note": AI_NOTE,
         "copy_button": COPY_BUTTON,
         "ai_text": ai_questions_text(),
+        "js_warning": JS_WARNING if signals.js_only else "",
+        "wix": wix_guide(signals.wix_mcp) if signals.wix_mcp else None,
+        "archive_note": ARCHIVE_NOTE,
+        "plugin_note": PLUGIN_NOTE,
     }
+
+
+# Подпись под «Скачать» на вкладке MCP (черновик агента)
+ARCHIVE_NOTE = f"Инструкция — в файле {config.INSTRUCTION_NAME} внутри архива."
+PLUGIN_NOTE = (
+    "Этот архив — сам плагин WordPress: загрузите его в админке сайта, не распаковывая. "
+    f"Инструкция — в файле {config.INSTRUCTION_NAME} внутри архива."
+)
 
 
 # --- Ответы ---
 
 ANSWER_ERROR = "Ответьте на все вопросы про MCP-сервер."
-CANT_HOST = (
-    "На вашем сайте MCP-сервер поставить не получится: {why}. Нужен хостинг, на который можно "
-    "загрузить свой файл с программой."
-)
-WHY_CONSTRUCTOR = "конструктор не даёт загрузить на сайт свою программу"
-WHY_NO_UPLOAD = "на ваш хостинг нельзя загрузить свой файл"
 
 
 class McpError(Exception):
@@ -309,7 +465,7 @@ class McpError(Exception):
 @dataclass
 class Answers:
     platform: str
-    upload: str
+    run: str  # один из METHODS (AUTO уже заменён на «проще всего»)
     topics: list[str]
     storage: str  # "" — вопрос не показывался
     actions: bool
@@ -377,9 +533,16 @@ def parse_answers(raw) -> Answers:
     chosen = _choices(raw, "hidden", required=False)
     always = _QUESTION["hidden"]["always"]
     hidden = [o[0] for o in _QUESTION["hidden"]["options"] if o[0] in chosen or o[0] in always]
+    platform = _choice(raw, "platform")
+    run = _choice(raw, "run")
+    allowed = RUN_BY_PLATFORM[platform]
+    if run == AUTO:
+        run = allowed[0]
+    elif run not in allowed:  # страница показывает только подходящие сайту способы
+        raise McpError(ANSWER_ERROR)
     return Answers(
-        platform=_choice(raw, "platform"),
-        upload=_choice(raw, "upload"),
+        platform=platform,
+        run=run,
         topics=_choices(raw, "topics", required=True),
         storage=_choice(raw, "storage") if _shown(_QUESTION["storage"], raw) else "",
         actions=_choice(raw, "actions") == "yes",
@@ -391,25 +554,35 @@ def parse_answers(raw) -> Answers:
 
 @dataclass
 class Plan:
-    template: str | None  # wordpress / pages / None — готовый файл не подойдёт
+    method: str  # один из METHODS
+    source: str  # wordpress (база WordPress) / wpapi (API WordPress, закрыт — страницы) / pages
     prompts: bool  # отдать промпты для нейросети пользователя
+    project: list[str] = field(default_factory=list)  # заготовки «внутри проекта»: supabase / vercel / netlify
 
 
-def plan(answers: Answers) -> Plan:
-    """Что получит пользователь (таблица в docs/TASKS.md, этап 8)."""
-    can_host = answers.platform != "constructor" and answers.upload != "no"
-    if not can_host and not answers.ai:
-        why = WHY_CONSTRUCTOR if answers.platform == "constructor" else WHY_NO_UPLOAD
-        raise McpError(CANT_HOST.format(why=why))
-    if not can_host:
-        return Plan(None, True)
-    return Plan("wordpress" if answers.platform == "wordpress" else "pages", answers.ai)
+_PROJECT_BY_NAME = {"Lovable": ["supabase"], "Vercel": ["vercel"], "Netlify": ["netlify"]}
 
 
-# --- Сборка mcp.php ---
+def plan(answers: Answers, platform: site_checks.Platform | None = None) -> Plan:
+    """Что получит пользователь (таблица в docs/TASKS.md, этап 11). platform — из анализа."""
+    platform = platform or site_checks.Platform()
+    wordpress = answers.platform == "wordpress"
+    if answers.run in (PLUGIN, HOSTING) and wordpress:
+        source = "wordpress"
+    elif wordpress:
+        source = "wpapi"
+    else:
+        source = "pages"
+    project = []
+    if answers.ai and platform.kind == site_checks.CODE:
+        project = _PROJECT_BY_NAME.get(platform.name, ["supabase", "vercel", "netlify"])
+    return Plan(answers.run, source, answers.ai, project)
+
+
+# --- Сборка файлов сервера ---
 
 def tools_for(answers: Answers) -> list[str]:
-    """Инструменты сервера по ответу на вопрос 3. Поиск и страница — всегда."""
+    """Инструменты сервера по ответу «О чём рассказывать». Поиск и страница — всегда."""
     tools = ["search_site", "get_page", "list_pages"]
     if "contacts" in answers.topics:
         tools.append("get_contacts")
@@ -420,10 +593,11 @@ def tools_for(answers: Answers) -> list[str]:
     return tools
 
 
-def server_config(site_url: str, answers: Answers) -> dict:
+def server_config(site_url: str, answers: Answers, source: str = "pages") -> dict:
     parsed = urlparse(site_url)
     return {
         "site_url": f"{parsed.scheme}://{parsed.netloc}/",
+        "source": source,
         "tools": tools_for(answers),
         "topics": answers.topics,
         "hide_account": "account" in answers.hidden,
@@ -436,35 +610,127 @@ def server_config(site_url: str, answers: Answers) -> dict:
     }
 
 
-def _php_part(name: str) -> str:
-    """Файл шаблона без открывающего <?php — части склеиваются в один файл."""
-    return re.sub(r"^<\?php\s*\n", "", _template(name), count=1)
-
-
 def _template(name: str) -> str:
     """Текст шаблона с переносами LF: git на Windows может отдать файл с CRLF."""
     return (TEMPLATES_DIR / name).read_text(encoding="utf-8").replace("\r\n", "\n")
 
 
-def render_php(template: str, server: dict) -> str:
+def _php_part(name: str) -> str:
+    """Файл шаблона без открывающего <?php — части склеиваются в один файл."""
+    return re.sub(r"^<\?php\s*\n", "", _template(name), count=1)
+
+
+def _comment_safe(text: str) -> str:
+    """Адрес сайта в комментарии в начале файла: «*/» закрыл бы комментарий."""
+    return text.replace("*/", "* /")
+
+
+def _settings_json(server: dict) -> str:
+    settings = json.dumps(server, ensure_ascii=False, indent=4)
+    if re.search(r"^\s*JSON\b", settings, re.M):  # не бывает: строки JSON в кавычках
+        raise ValueError("Настройки ломают nowdoc")
+    return settings
+
+
+_PHP_PARTS = {
+    "wordpress": ["wordpress.php"],
+    "pages": ["pages.php"],
+    "wpapi": ["wpapi.php", "pages.php"],  # wpapi.php берёт у pages.php чтение страниц
+}
+
+
+def render_php(source: str, server: dict) -> str:
     """Один файл mcp.php: настройки + чтение данных сайта + протокол MCP.
 
     Настройки — JSON внутри nowdoc (<<<'JSON'): PHP ничего в нём не подставляет и не выполняет,
     поэтому адреса из анкеты не могут стать кодом.
     """
-    settings = json.dumps(server, ensure_ascii=False, indent=4)
-    if re.search(r"^\s*JSON\b", settings, re.M):  # не бывает: строки JSON в кавычках
-        raise ValueError("Настройки ломают nowdoc")
     head = _template("header.php")
-    head = head.replace("%SITE%", server["site_url"]).replace("%DATE%", server["generated"])
-    head = head.replace("%SETTINGS%", settings)
-    return head + "\n" + _php_part(f"{template}.php") + "\n" + _php_part("core.php")
+    head = head.replace("%SITE%", _comment_safe(server["site_url"])).replace("%DATE%", server["generated"])
+    head = head.replace("%SETTINGS%", _settings_json(server))
+    parts = [head] + [_php_part(name) for name in _PHP_PARTS[source]] + [_php_part("core.php")]
+    return "\n".join(parts)
+
+
+def render_plugin(server: dict) -> str:
+    """Главный файл плагина WordPress: заголовок плагина, данные из WordPress, протокол, запуск по /mcp."""
+    head = _template("plugin_header.php")
+    head = head.replace("%SITE%", _comment_safe(server["site_url"])).replace("%DATE%", server["generated"])
+    head = head.replace("%VERSION%", server["server_version"]).replace("%SETTINGS%", _settings_json(server))
+    body = [_php_part("wordpress.php"), _php_part("core.php"), _php_part("plugin_boot.php")]
+    return "\n".join([head, *body, "} // if (!function_exists('mcp_main')) — начало в заголовке плагина\n"])
+
+
+_JS_WHERE = {
+    "cloudflare": "для Cloudflare Workers",
+    "node": "для своего сервера с Node.js",
+    "supabase": "функция Supabase (Lovable)",
+    "vercel": "функция Vercel",
+    "netlify": "функция Netlify",
+}
+
+
+def render_js(wrapper: str, server: dict) -> str:
+    """Один JS-файл: настройки + ядро (core.js) + запуск под место (wrap_*.js).
+
+    Настройки — JSON: в JavaScript это обычное значение-объект, текст из анкеты кодом не станет.
+    """
+    head = _template("js_header.js")
+    head = head.replace("%SITE%", _comment_safe(server["site_url"])).replace("%DATE%", server["generated"])
+    head = head.replace("%WHERE%", _JS_WHERE[wrapper]).replace("%SETTINGS%", json.dumps(server, ensure_ascii=False, indent=2))
+    return "\n".join([head, _template("core.js"), _template(f"wrap_{wrapper}.js")])
+
+
+_PROJECT_FILES = {
+    "supabase": f"{PROJECT_DIR}/Lovable-Supabase/supabase/functions/mcp/index.ts",
+    "vercel": f"{PROJECT_DIR}/Vercel/api/mcp.js",
+    "netlify": f"{PROJECT_DIR}/Netlify/netlify/functions/mcp.mjs",
+}
+
+
+def server_file(plan_: Plan) -> str:
+    """Имя файла сервера в архиве."""
+    if plan_.method == PLUGIN:
+        return f"{PLUGIN_SLUG}/{PLUGIN_SLUG}.php"
+    if plan_.method == CLOUDFLARE:
+        return WORKER_FILE
+    if plan_.method == NODE:
+        return NODE_FILE
+    return PHP_FILE
+
+
+def build(site_url: str, answers: Answers, plan_: Plan, js_only: bool = False) -> tuple[str, bytes]:
+    """Архив для скачивания: (имя архива, байты zip).
+
+    Плагин WordPress — сам архив плагина (папка site-mcp внутри): его загружают в WordPress не
+    распаковывая, инструкция лежит в той же папке. Остальное — файл сервера и ИНСТРУКЦИЯ.txt.
+    """
+    server = server_config(site_url, answers, plan_.source)
+    name = server_file(plan_)
+    files: dict[str, str] = {}
+    if plan_.method == PLUGIN:
+        files[name] = render_plugin(server)
+    elif plan_.method in (CLOUDFLARE, NODE):
+        files[name] = render_js(plan_.method, server)
+    else:
+        files[name] = render_php(plan_.source, server)
+    for wrapper in plan_.project:
+        files[_PROJECT_FILES[wrapper]] = render_js(wrapper, server)
+    folder = f"{PLUGIN_SLUG}/" if plan_.method == PLUGIN else ""
+    if plan_.prompts:
+        files[folder + PROMPTS_FILE] = prompts_text(server["site_url"], answers, plan_)
+    files[folder + config.INSTRUCTION_NAME] = instruction_text(site_url, answers, plan_, js_only) + "\r\n"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path, text in files.items():
+            archive.writestr(path, text.encode("utf-8"))
+    return (PLUGIN_ARCHIVE_NAME if plan_.method == PLUGIN else ARCHIVE_NAME), buffer.getvalue()
 
 
 # --- Промпты для нейросети пользователя ---
 
 _TOPIC_TEXT = {option[0]: option[1].lower() for option in _QUESTION["topics"]["options"]}
-# Фраза промпта 1 о том, где лежат данные. Вопрос 4 скрыт (нет товаров, услуг и записи) — фразы нет.
+# Фраза промпта 1 о том, где лежат данные. Вопрос скрыт (нет товаров, услуг и записи) — фразы нет.
 _STORAGE_TEXT = {
     "pages": " Я думаю, что данные лежат прямо на страницах сайта.",
     "admin": " Я думаю, что данные лежат в админке сайта (в базе данных).",
@@ -479,24 +745,33 @@ _HIDDEN_TEXT = {
     "stock": "закупочные цены и остатки на складе",
     "drafts": "черновики и неопубликованное",
 }
+_PROJECT_TEXT = {
+    "supabase": "Lovable-Supabase — функция Supabase (у Lovable бэкенд на Supabase): положи её в "
+    "supabase/functions/mcp/index.ts и обязательно выключи для неё проверку ключа — в supabase/config.toml "
+    "раздел [functions.mcp] со строкой verify_jwt = false, иначе ассистенты получат ошибку 401",
+    "vercel": "Vercel — функция для проекта на Vercel: api/mcp.js (у Next.js — app/api/mcp/route.js)",
+    "netlify": "Netlify — функция для проекта на Netlify: netlify/functions/mcp.mjs",
+}
 
 
 def prompts_text(site_url: str, answers: Answers, plan_: Plan) -> str:
-    """ПРОМПТЫ.txt: что по очереди отправить своей нейросети вместе с проектом и mcp.php."""
+    """ПРОМПТЫ.txt: что по очереди отправить своей нейросети вместе с проектом и файлом сервера."""
     topics = ", ".join(_TOPIC_TEXT[t] for t in answers.topics)
     hidden = ", ".join(_HIDDEN_TEXT[h] for h in answers.hidden)
     if answers.hidden_paths:
         hidden += ", страницы " + ", ".join(answers.hidden_paths)
     storage = _STORAGE_TEXT[answers.storage]
-    base = (
-        "В архиве есть заготовка mcp.php — рабочий MCP-сервер, который читает страницы сайта."
-        if plan_.template
-        else "В архиве есть заготовка mcp.php — пример MCP-сервера на PHP. Мой хостинг PHP-файлы, "
-        "скорее всего, не запускает, поэтому её нужно перенести на то, что у меня есть."
-    )
+    file_name = server_file(plan_).rsplit("/", 1)[-1]
+    base = f"В архиве есть {file_name} — рабочий MCP-сервер, который читает мой сайт."
+    if plan_.project:
+        where = "; ".join(_PROJECT_TEXT[item] for item in plan_.project)
+        base += (
+            f" В папке {PROJECT_DIR} — та же программа, оформленная как функция проекта ({where}). "
+            "Если мой сайт работает на одной из этих платформ, удобнее встроить сервер в проект."
+        )
     parts = [
-        "Как пользоваться: откройте проект сайта в своей нейросети (ChatGPT, Claude, Cursor…), "
-        "приложите файл mcp.php из архива и отправляйте промпты по одному, дожидаясь ответа.",
+        "Как пользоваться: откройте проект сайта в своей нейросети (ChatGPT, Claude, Cursor, Lovable…), "
+        f"приложите файлы из архива и отправляйте промпты по одному, дожидаясь ответа.",
         "",
         "=== Промпт 1 — разобраться ===",
         f"Я хочу сделать MCP-сервер для своего сайта {site_url}, чтобы ИИ-ассистенты (ChatGPT, Claude) "
@@ -506,17 +781,16 @@ def prompts_text(site_url: str, answers: Answers, plan_: Plan) -> str:
         "",
         "=== Промпт 2 — сделать ===",
         (
-            "Проверь, что инструменты mcp.php находят на страницах всё, о чём ассистент должен "
+            f"Проверь, что инструменты {file_name} находят на страницах всё, о чём ассистент должен "
             "рассказывать, и доработай, если чего-то не хватает: например, добавь отдельный инструмент "
             "для услуг с ценами."
             if answers.storage in ("pages", "")
-            else "Доработай mcp.php так, чтобы его инструменты брали данные прямо оттуда, где они "
+            else f"Доработай {file_name} так, чтобы его инструменты брали данные прямо оттуда, где они "
             "хранятся, а не со страниц сайта."
         )
-        + " Протокол MCP в заготовке уже сделан, меняй только части с данными. "
-        "Сервер должен работать по адресу вида https://мой-сайт/mcp.php (или другому, если у меня "
-        "не PHP — тогда перепиши под мой хостинг, сохранив протокол: Streamable HTTP, версии "
-        "2026-07-28 и 2025-11-25).",
+        + " Протокол MCP в файле уже сделан, меняй только части с данными (протокол: Streamable HTTP, "
+        "версии 2026-07-28 и 2025-11-25). Если сервер должен работать в другом месте, чем задумано, — "
+        "перенеси его туда, сохранив протокол.",
     ]
     if answers.actions:
         parts += [
@@ -529,11 +803,14 @@ def prompts_text(site_url: str, answers: Answers, plan_: Plan) -> str:
     parts += [
         "",
         "=== Промпт 3 — проверить ===",
-        "Проверь mcp.php на безопасность: он открыт всему интернету без пароля. Он не должен отдавать "
+        f"Проверь {file_name} на безопасность: он открыт всему интернету без пароля. Он не должен отдавать "
         f"{hidden}, пароли, ключи и настройки сайта. Все запросы к базе — только на чтение"
         + (" (кроме инструментов для заявок)" if answers.actions else "")
         + ". Проверь, что есть ограничение частоты запросов и что сервер не ходит на чужие сайты по "
         "адресам из запроса. Напиши, как проверить сервер программой MCP Inspector.",
+        "",
+        "Проверка: откройте адрес сервера в браузере — он должен написать «MCP-сервер работает». Потом "
+        "подключите адрес в ассистенте и задайте ему вопрос о сайте.",
     ]
     if answers.actions:
         parts += [
@@ -555,46 +832,124 @@ _TOOL_TEXT = {
     "list_products": "показывает товары с ценой и наличием",
     "list_articles": "показывает статьи и новости",
 }
+_HTTPS = "Адрес должен начинаться с https:// — без сертификата ассистенты не подключатся."
+CADDY_EXAMPLE = "mcp.ваш-домен.ru {\r\n    reverse_proxy 127.0.0.1:8787\r\n}"
+SYSTEMD_EXAMPLE = (
+    "[Unit]\r\nDescription=MCP-сервер сайта\r\nAfter=network.target\r\n\r\n[Service]\r\n"
+    "ExecStart=/usr/bin/node /opt/site-mcp/mcp.mjs\r\nRestart=always\r\nUser=www-data\r\n\r\n"
+    "[Install]\r\nWantedBy=multi-user.target"
+)
 
 
-def instruction_text(site_url: str, answers: Answers, plan_: Plan) -> str:
-    """Раздел инструкции про MCP-сервер (CRLF — для Блокнота)."""
+def _steps(lines: list[str]) -> list[str]:
+    return [f"{number}. {line}" for number, line in enumerate(lines, 1)]
+
+
+def _connect(address: str) -> str:
+    return f"Подключите адрес {address} в ассистенте. " + " ".join(CONNECT_STEPS)
+
+
+def _works(address: str) -> str:
+    return (
+        f"Откройте {address} в браузере. Должна появиться строка «MCP-сервер работает и читает сайт …». "
+        "Если сервер пишет, что прочитать сайт не получилось, — в строке сказано почему."
+    )
+
+
+def method_steps(site_url: str, plan_: Plan) -> list[str]:
+    """Шаги установки для выбранного способа (без общего пояснения про MCP)."""
     root = urlparse(site_url)
-    address = f"https://{root.netloc}/{PHP_FILE}"
-    lines = [config.MCP_FILE, config.FILE_ABOUT[config.MCP_FILE], ""]
-    if plan_.template:
+    site = f"https://{root.netloc}"
+    if plan_.method == PLUGIN:
+        address = f"{site}/mcp"
+        return _steps([
+            "В админке WordPress откройте «Плагины» → «Добавить новый» → «Загрузить плагин».",
+            f"Выберите скачанный архив {PLUGIN_ARCHIVE_NAME} — распаковывать его не нужно — и нажмите "
+            "«Установить», затем «Активировать».",
+            _works(address) + f" Если открылась страница «не найдено», используйте адрес {site}/?site-mcp — "
+            "он же написан в списке плагинов под названием плагина.",
+            _connect(address),
+        ]) + [_HTTPS, "Нужен PHP 7.4 или новее.", "Чтобы отключить сервер, деактивируйте или удалите плагин."]
+    if plan_.method == HOSTING:
+        address = f"{site}/{PHP_FILE}"
         where = (
             "в папку, где лежит WordPress (рядом с файлом wp-config.php)"
-            if plan_.template == "wordpress"
+            if plan_.source == "wordpress"
             else "в корень сайта (туда, где лежит главная страница, обычно index.html или index.php)"
         )
-        tools = "; ".join(_TOOL_TEXT[t] for t in tools_for(answers))
-        lines += [
-            f"1. Загрузите файл {PHP_FILE} {where} — по FTP или через файловый менеджер в панели хостинга.",
-            f"2. Откройте в браузере {address}. Должна появиться строка «MCP-сервер сайта работает». "
-            "Если вместо неё скачался файл или видно текст программы — хостинг не запускает PHP, "
-            "напишите в его поддержку.",
-            "3. Подключите этот адрес в ассистенте. ChatGPT: в настройках найдите раздел приложений "
-            "или коннекторов и добавьте свой по адресу выше (нужен платный тариф). Claude: в настройках "
-            "откройте «Коннекторы» и добавьте свой коннектор по этому адресу.",
-            "Адрес должен начинаться с https:// — без сертификата ассистенты не подключатся.",
-            "Нужен PHP 7.4 или новее.",
-            "",
-            f"Что умеет сервер: {tools}. Он только читает то, что и так открыто на сайте; ничего не меняет "
-            "и не отправляет. Данные всегда свежие: сервер берёт их с сайта в момент запроса.",
+        return _steps([
+            f"Загрузите файл {PHP_FILE} {where} — через файловый менеджер в панели хостинга или по FTP.",
+            _works(address) + " Если вместо строки скачался файл или видно текст программы — хостинг не "
+            "запускает PHP, напишите в его поддержку.",
+            _connect(address),
+        ]) + [_HTTPS, "Нужен PHP 7.4 или новее.", f"Чтобы отключить сервер, удалите {PHP_FILE} с хостинга."]
+    if plan_.method == OTHER_HOSTING:
+        return _steps([
+            f"Загрузите файл {PHP_FILE} на хостинг, где у вас есть другой сайт, — в его корневую папку или в "
+            "отдельную папку, например mcp.",
+            _works(f"адрес файла (например, https://другой-сайт/{PHP_FILE})") + " Если сайт прочитать не "
+            "получилось, а сам сайт открывается, — хостинг не пускает запросы наружу: спросите его поддержку.",
+            _connect("этого файла"),
+        ]) + [_HTTPS, "Нужен PHP 7.4 или новее.", f"Чтобы отключить сервер, удалите {PHP_FILE} с хостинга."]
+    if plan_.method == CLOUDFLARE:
+        return _steps([
+            "Зарегистрируйтесь на dash.cloudflare.com — это бесплатно, карта не нужна.",
+            "В панели откройте раздел Workers (Workers & Pages), создайте новый Worker из шаблона «Hello World» "
+            "и нажмите Deploy.",
+            f"Нажмите «Edit code», удалите весь код и вставьте содержимое файла {WORKER_FILE}: откройте его "
+            "Блокнотом, выделите всё (Ctrl+A), скопируйте (Ctrl+C) и вставьте (Ctrl+V). Нажмите Deploy.",
+            "Cloudflare покажет адрес сервера вида https://имя.ваше-имя.workers.dev. " + _works("его"),
+            _connect("сервера"),
+        ]) + [
+            "Бесплатный тариф Cloudflare — до 100 000 запросов в сутки, для сайта этого с запасом.",
+            "Чтобы отключить сервер, удалите Worker в панели Cloudflare.",
         ]
-        if plan_.template == "pages":
-            lines.append("Если на сайте есть sitemap.xml, сервер найдёт по нему все страницы, иначе — только те, на которые есть ссылки с главной.")
-        if answers.storage == "external" or "booking" in answers.topics or answers.actions:
-            lines.append(
-                "Свободное время для записи, данные из 1С и других программ и действия за клиента готовый "
-                "файл не умеет — для этого нужна доработка. Проще всего сделать её с нейросетью."
-            )
-        lines.append(f"Чтобы отключить сервер, удалите {PHP_FILE} с хостинга.")
-    if plan_.prompts:
-        if plan_.template:
-            lines.append("")
+    # NODE
+    return _steps([
+        f"Скопируйте {NODE_FILE} на сервер, например в /opt/site-mcp/. Нужен Node.js 18 или новее.",
+        f"Запустите: node {NODE_FILE}. Сервер слушает 127.0.0.1:8787 (другой порт: PORT=9000 node {NODE_FILE}).",
+        "Включите https через Caddy — он сам получит сертификат. В файле /etc/caddy/Caddyfile:\r\n"
+        + CADDY_EXAMPLE,
+        "Чтобы сервер запускался сам, создайте службу /etc/systemd/system/site-mcp.service:\r\n"
+        + SYSTEMD_EXAMPLE + "\r\nи выполните: systemctl enable --now site-mcp",
+        _works("https://mcp.ваш-домен.ru"),
+        _connect("https://mcp.ваш-домен.ru"),
+    ]) + [_HTTPS, "Чтобы отключить сервер, остановите службу: systemctl disable --now site-mcp."]
+
+
+def instruction_text(site_url: str, answers: Answers, plan_: Plan, js_only: bool = False) -> str:
+    """ИНСТРУКЦИЯ.txt для MCP-сервера (CRLF — для Блокнота)."""
+    lines = [config.MCP_FILE, config.FILE_ABOUT[config.MCP_FILE], ""]
+    if answers.platform == "wix":
+        lines += [
+            f"У сайта на Wix уже есть встроенный MCP-сервер: {wix_mcp_url(site_url)}. Свой сервер нужен, только "
+            "если хотите сами решать, что показывать ассистенту.",
+            "",
+        ]
+    if js_only:
+        lines += [JS_WARNING, ""]
+    lines += method_steps(site_url, plan_)
+    tools = "; ".join(_TOOL_TEXT[t] for t in tools_for(answers))
+    lines += [
+        "",
+        f"Что умеет сервер: {tools}. Он только читает то, что и так открыто на сайте; ничего не меняет "
+        "и не отправляет. Данные всегда свежие: сервер берёт их с сайта в момент запроса.",
+    ]
+    if plan_.source == "pages":
         lines.append(
-            f"В файле {PROMPTS_FILE} — промпты для вашей нейросети: с ними она доделает {PHP_FILE} под ваш сайт."
+            "Если на сайте есть sitemap.xml, сервер найдёт по нему все страницы, иначе — только те, на которые "
+            "есть ссылки с главной."
         )
+    if plan_.source == "wpapi":
+        lines.append(
+            "Записи, страницы и товары сервер берёт через открытое API WordPress. Если на сайте его закрыли "
+            "(например, плагином безопасности), сервер будет читать страницы сайта."
+        )
+    if answers.storage == "external" or "booking" in answers.topics or answers.actions:
+        lines.append(
+            "Свободное время для записи, данные из 1С и других программ и действия за клиента готовый "
+            "сервер не умеет — для этого нужна доработка. Проще всего сделать её с нейросетью."
+        )
+    if plan_.prompts:
+        lines += ["", f"В файле {PROMPTS_FILE} — промпты для вашей нейросети: с ними она доделает сервер под ваш сайт."]
     return "\r\n".join(lines)

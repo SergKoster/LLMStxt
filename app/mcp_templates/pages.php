@@ -337,7 +337,43 @@ function mcp_snippet($text, $words)
     return ($at > 0 ? '…' : '') . mcp_cut($snippet, 300);
 }
 
-function mcp_site_call($name, $args, $config)
+/** Самопроверка: открыли адрес сервера в браузере — читается ли сайт (этап 11.4.3). */
+function mcp_pages_selfcheck($config)
+{
+    $head = 'MCP-сервер работает.';
+    $home = mcp_fetch($config['site_url'], $config);
+    if (!$home) {
+        return $head . ' Но прочитать сайт ' . $config['site_url'] . ' не получилось: сайт не открылся (или хостинг '
+            . 'не пускает запросы наружу). Проверьте, что сайт открывается в браузере.';
+    }
+    if ($home[0] !== 200) {
+        return $head . ' Но сайт ' . $config['site_url'] . ' ответил ошибкой ' . $home[0]
+            . ' — серверу нечего читать. Проверьте адрес сайта в настройках в начале файла.';
+    }
+    if (mb_strlen(mcp_html_to_text($home[2]), 'UTF-8') < 200 && preg_match('~<div[^>]+id=["\'](root|app|__next)["\']~i', $home[2])) {
+        return $head . ' Сайт ' . $config['site_url'] . ' открывается, но его текст рисуют скрипты — серверу почти '
+            . 'нечего читать. Включите на сайте предварительную отрисовку страниц.';
+    }
+    return null;
+}
+
+if (!function_exists('mcp_site_selfcheck')) {
+    function mcp_site_selfcheck($config)
+    {
+        $problem = mcp_pages_selfcheck($config);
+        return $problem !== null ? $problem
+            : 'MCP-сервер работает и читает сайт ' . $config['site_url'] . '. Подключите этот адрес в ИИ-ассистенте.';
+    }
+}
+
+if (!function_exists('mcp_site_call')) {
+    function mcp_site_call($name, $args, $config)
+    {
+        return mcp_pages_call($name, $args, $config);
+    }
+}
+
+function mcp_pages_call($name, $args, $config)
 {
     switch ($name) {
         case 'search_site':

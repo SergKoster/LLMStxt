@@ -18,9 +18,10 @@ llms/
 │   ├── site_checks.py   # проверки по уже скачанным ответам (в сеть не ходит)
 │   ├── cleanup.py       # удаление файлов старше 1 часа
 │   ├── limits.py        # лимит попыток в час: по IP и по проверяемому сайту
-│   ├── mcp.py           # этап 8: признаки «нужен ли MCP», анкета, сборка mcp.php, промпты
+│   ├── mcp.py           # этапы 8, 11: признаки «нужен ли MCP», анкета, сборка серверов, промпты
 │   ├── instructions.py  # этап 9: куда положить файл — под платформу сайта
-│   ├── mcp_templates/   # части mcp.php: header (настройки), wordpress / pages (данные), core (протокол)
+│   ├── mcp_templates/   # части серверов: PHP (header, wordpress / pages / wpapi, core, plugin_*),
+│   │                    #   JS (js_header, core.js, wrap_cloudflare / node / supabase / vercel / netlify)
 │   ├── sandbox/
 │   │   └── sitecustomize.py  # защита процесса llms-gen: только интернет, порты 80/443
 │   └── static/
@@ -40,8 +41,8 @@ llms/
 1. Браузер открывает `/` → `index.html`.
 1а. (Этап 3) JS шлёт `POST /analyze {url}` → сервер сразу отвечает отчётом: советы по сайту и
    список файлов с пометкой «рекомендуем». Пользователь выбирает файлы галочками.
-2. JS шлёт `POST /generate {url, files}` — `url` уже со схемой, которую выбрал анализ. Если выбран
-   «MCP-сервер» — ещё `mcp: {ответы анкеты}` (этап 8).
+2. JS шлёт `POST /generate {url, files}` — `url` уже со схемой, которую выбрал анализ. MCP-сервер —
+   на своей вкладке: `POST /generate-mcp {url, mcp: {ответы анкеты}}`, архив сразу в ответе (этап 11).
 3. Сервер: проверка URL → `task_id = uuid4()` → запись задачи со статусом `processing` →
    `BackgroundTasks.add_task(...)` → ответ `{task_id, status: "processing"}`.
 4. Фоновая функция запускает `llms-gen`, ждёт до 180 секунд, пишет файл или текст ошибки.
@@ -55,9 +56,10 @@ llms/
 | Метод | Путь | Ответ |
 |---|---|---|
 | GET | `/` | страница |
-| POST | `/analyze` | `200 {status: "done", url, platform, files, advice, instruction}` · `422 {status: "error", error}` · `429` занято или лимит |
+| POST | `/analyze` | `200 {status: "done", url, platform, files, advice, passed, skipped, mcp, instruction}` · `422 {status: "error", error}` · `429` занято или лимит |
 | POST | `/generate` | `200 {task_id, status: "processing"}` · `422 {status: "error", error}` при плохом URL · `429` занято или лимит |
 | GET | `/status/{task_id}` | файл · `{status: "processing"}` · `{status: "error", error}` · `404` для неизвестного id |
+| POST | `/generate-mcp` | архив zip (`mcp-server.zip` или `site-mcp.zip` — плагин) · `422 {status: "error", error}` |
 
 ## Решения по модулям
 
@@ -316,6 +318,54 @@ llms/
   сравнивается с тем, с которым она запущена (`selection()`), — приписка «Выбор изменился».
   `reveal()` прокручивает к отчёту, «Скачать», ошибке, неотвеченному вопросу анкеты
   (`markMissing()`, класс `.missing`). В анкете вопрос `ai` — первым, у `topics` — `required`.
+
+## Этап 11 — вкладки, MCP для любого сайта, пройденные проверки (2026-11-22)
+
+- **Страница** (`index.html`, `app.js`, `style.css`): после анализа — вкладки «Проверка сайта»
+  (отчёт, блок «Что в порядке», `llms.txt` / `llms-full.txt` / `sitemap.xml`) и «MCP-сервер»
+  (пометка, гайд Wix, предупреждение о скриптах, анкета, своя «Сгенерировать»). Роли
+  `tablist` / `tab` / `tabpanel`, стрелки переключают вкладки. Открытая вкладка, ответы анкеты и
+  собранный архив MCP — в `sessionStorage`; архив MCP на сервере не хранится, после перезагрузки
+  страница запрашивает его заново (`requestMcp(…, quiet)`).
+- **«Что в порядке»** (`site_checks.PASSED`, `SKIP_*`, `CheckResult`, `check_summary`): анализ
+  собирает каждую проверку в `CheckResult` (советы / причина «не проверили» / свой текст «в
+  порядке»), `/analyze` отдаёт `passed` и `skipped`. Проблема не попадает ни в один из списков.
+- **`POST /generate-mcp {url, mcp, platform, js_only}`** — архив сразу в ответе (`application/zip`),
+  без задачи, файла на диске и лимита попыток (ответ владельца 5). `/generate` MCP больше не
+  принимает. Пометка, пояснение и анкета — `mcp.form` в ответе `/analyze` (`mcp`).
+- **Анкета** (`mcp.QUESTIONS`): у вопроса подсказка `hint`, у варианта — третий элемент
+  `[значение, текст, подсказка]`. Вопрос `run` «Где будет работать» — варианты по ответу
+  `platform` (`RUN_BY_PLATFORM`, первый — «проще всего», `auto` = первый); пока на `platform` нет
+  ответа, `run` скрыт. Вопроса про загрузку файлов больше нет.
+- **План** (`mcp.plan`): `method` (plugin / hosting / other_hosting / cloudflare / node) и
+  `source`: `wordpress` — база WordPress (плагин или `mcp.php` в папке WordPress), `wpapi` —
+  API WordPress (`/wp-json/wp/v2/…`, товары — Store API WooCommerce `/wc/store/v1/products`;
+  закрыт — страницы), `pages` — страницы сайта. `project` — заготовки «внутри проекта» (ветка
+  с нейросетью для сайтов на своём коде): `supabase` / `vercel` / `netlify` по названию платформы,
+  иначе все три.
+- **Сборка** (`mcp.build`): PHP — `header.php` + (`wordpress.php` | `pages.php` | `wpapi.php` +
+  `pages.php`) + `core.php`; `wpapi.php` переопределяет `mcp_site_call` / `mcp_site_selfcheck`,
+  остальное берёт у `pages.php` (там они объявлены через `function_exists`). Плагин —
+  `plugin_header.php` + `wordpress.php` + `core.php` + `plugin_boot.php`, весь код внутри
+  `if (!function_exists('mcp_main'))`: если рядом лежит `mcp.php`, плагин молчит, а не роняет
+  сайт. Плагин отвечает на `/mcp` (или `/?site-mcp` при «простых» ссылках WordPress), адрес — в
+  списке плагинов. JS — `js_header.js` (настройки JSON) + `core.js` + `wrap_<место>.js`.
+- **JS-ядро** (`core.js`): тот же протокол и инструменты, что у PHP; `handle(request, ctx)` на
+  стандартных `Request`/`Response`. Обёртки: Cloudflare (`export default { fetch }`, кэш —
+  память экземпляра + Cache API), Node.js (`node:http`, IP из `X-Forwarded-For` только от
+  локального прокси), Supabase (`Deno.serve`), Vercel (`GET`/`POST`), Netlify (`config.path`).
+- **Экономный режим Cloudflare** (`ctx.light`): 10 мс процессора на запрос. Из страницы сначала
+  вырезаются скрипты и стили, остаётся не больше 200 000 знаков (обрезка по концу тега), за вызов
+  разбирается не больше 1 200 000 знаков исходного HTML, по одной странице; список страниц и
+  контакты новых страниц не дочитывают. На `*.workers.dev` Cache API не работает — кэш только в
+  памяти экземпляра.
+- **Самопроверка**: GET по адресу сервера (PHP и JS) — «MCP-сервер работает и читает сайт …» или
+  причина: сайт не открылся / ответил ошибкой / текст рисуют скрипты / API WordPress закрыт.
+- **Wix**: при анализе сайта на Wix — один POST `initialize` на `сайт/_api/mcp` (у
+  `*.wixsite.com` — в папке сайта); ответил — `mcp.wix` с гайдом. `probe.fetch` умеет POST с JSON
+  (`json_body`).
+- **Проверка живых серверов**: `python tests/mcp_protocol_check.py <адрес сервера> [адрес сайта]
+  [запрос для поиска]`. Cloudflare локально — `npx wrangler dev worker.js` (движок workerd).
 
 ## Этап 3 — анализ сайта (2026-11-12)
 

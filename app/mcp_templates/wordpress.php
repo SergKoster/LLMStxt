@@ -2,18 +2,25 @@
 /* ---------- Данные сайта на WordPress (берутся прямо из базы, только опубликованное) ---------- */
 
 // WordPress подключается в общей области видимости: его файлы рассчитывают на глобальные переменные.
-$MCP_WP_LOADED = false;
-if (is_file(__DIR__ . '/wp-load.php')) {
+// В плагине (этап 11.4.7) WordPress уже загружен — подключать нечего.
+if (!function_exists('get_post') && is_file(__DIR__ . '/wp-load.php')) {
     define('WP_USE_THEMES', false);
     ob_start(); // плагины иногда что-то печатают — в ответ это не попадёт
     require_once __DIR__ . '/wp-load.php';
-    $MCP_WP_LOADED = function_exists('get_post');
 }
+$GLOBALS['MCP_WP_LOADED'] = function_exists('get_post');
 
 function mcp_site_problem()
 {
-    global $MCP_WP_LOADED;
-    return $MCP_WP_LOADED ? null : 'файл mcp.php нужно положить в папку WordPress, рядом с wp-config.php';
+    return $GLOBALS['MCP_WP_LOADED'] ? null : 'файл mcp.php нужно положить в папку WordPress, рядом с wp-config.php';
+}
+
+function mcp_site_selfcheck($config)
+{
+    $count = wp_count_posts('page');
+    $pages = $count && isset($count->publish) ? (int)$count->publish : 0;
+    return 'MCP-сервер работает и берёт данные прямо из WordPress (опубликованных страниц: ' . $pages
+        . '). Подключите этот адрес в ИИ-ассистенте.';
 }
 
 function mcp_wc_ready()

@@ -1,7 +1,9 @@
-"""Проверка живого mcp.php по протоколу MCP: старые клиенты (initialize) и новые (2026-07-28).
+"""Проверка живого MCP-сервера (mcp.php, плагин, worker.js, mcp.mjs) по протоколу MCP: старые
+клиенты (initialize) и новые (2026-07-28).
 
-Запуск вручную, сервер должен уже работать (docs/ARCHITECTURE.md, «MCP-сервер»):
+Запуск вручную, сервер должен уже работать (docs/ARCHITECTURE.md, этапы 8 и 11):
     python tests/mcp_protocol_check.py http://localhost:8081/mcp.php
+    python tests/mcp_protocol_check.py http://127.0.0.1:8787/ https://сайт/ "что искать"
 
 Печатает ответы инструментов; при ошибке протокола падает с AssertionError.
 """
@@ -97,6 +99,8 @@ def check(url, calls):
     print("Инструменты:", ", ".join(tools))
     results = {}
     for name, args in calls:
+        if name not in tools:  # инструмент выключен в анкете
+            continue
         status, body = modern(url, "tools/call", {"name": name, "arguments": args}, name=name)
         assert status == 200, body
         results[(name, json.dumps(args, ensure_ascii=False))] = body["result"]
@@ -106,14 +110,17 @@ def check(url, calls):
 
 
 if __name__ == "__main__":
+    # Второй аргумент — адрес сайта, если сервер работает не на нём (Cloudflare, Node, другой хостинг)
     target = sys.argv[1]
+    site = sys.argv[2] if len(sys.argv) > 2 else target.rsplit("/", 1)[0] + "/"
+    query = sys.argv[3] if len(sys.argv) > 3 else "доставка"
     check(target, [
-        ("search_site", {"query": "доставка"}),
+        ("search_site", {"query": query}),
         ("list_pages", {}),
         ("get_contacts", {}),
         ("list_products", {}),
         ("list_articles", {}),
-        ("get_page", {"url": target.rsplit("/", 1)[0] + "/"}),
+        ("get_page", {"url": site}),
         ("get_page", {"url": "https://example.org/"}),
     ])
     print("\nПротокол в порядке.")

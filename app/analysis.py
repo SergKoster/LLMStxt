@@ -104,8 +104,8 @@ def offer_files(
     """Правила рекомендаций (ответы владельца 2–4 по этапу 3 и 1 по этапу 4, docs/TASKS.md).
 
     many_pages — с главной есть ссылки на другие страницы этого же сайта.
-    signals — признаки сайта для пункта «MCP-сервер» (этап 8); signals.js_only — текст сайта
-    рисуют скрипты (этап 9.2). platform и root — для подсказки, куда положить файл (этап 9.3).
+    signals.js_only — текст сайта рисуют скрипты (этап 9.2). platform и root — для подсказки,
+    куда положить файл (этап 9.3).
     """
     signals = signals or mcp.Signals()
     platform = platform or site_checks.Platform()
@@ -133,12 +133,21 @@ def offer_files(
         sitemap = FileOffer(config.SITEMAP_FILE, True, NO_SITEMAP, "")
     else:
         sitemap = FileOffer(config.SITEMAP_FILE, False, NO_SITEMAP_ONE_PAGE, "")
-    recommended, reason = mcp.offer(signals)
-    offers = [llms, full, sitemap, FileOffer(config.MCP_FILE, recommended, reason, "")]
+    offers = [llms, full, sitemap]  # MCP-сервер — на своей вкладке (этап 11), пометка — mcp.form
     for offer in offers:
         offer.about = instructions.about(offer.name, platform, root)
         offer.howto = instructions.note(offer.name, platform, root)
     return offers
+
+
+def wix_mcp(main_url: str) -> str:
+    """Адрес встроенного MCP-сервера сайта на Wix, если он отвечает, иначе "" (этап 11.5.4)."""
+    url = mcp.wix_mcp_url(main_url)
+    try:
+        answer = probe.fetch(url, timeout=config.ANALYSIS_REQUEST_TIMEOUT_SECONDS, max_bytes=16384, json_body=mcp.WIX_MCP_PROBE)
+    except (probe.NoAnswer, probe.Unusable):
+        return ""
+    return url if mcp.is_mcp_answer(answer.status, answer.body) else ""
 
 
 def https_state(main_url: str) -> str:
@@ -311,30 +320,68 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
         if _service_file(future.result(), item.looks_real)
     ]
 
-    advice = [
-        site_checks.check_secret_keys(keys),
-        site_checks.check_service_files(open_files),
-        site_checks.check_php_errors(all_pages),
-        site_checks.check_php_version(
-            main_answer.headers, date.today(), config.PHP_SECURITY_EOL, config.PHP_DISTRO_SUPPORT
+    now = datetime.now(timezone.utc)
+    cert_dates = cert.result() if cert else None
+    image_result = image.result() if image else site_checks.IMAGE_UNKNOWN
+    is_https = main_url.startswith("https://")
+    days_left = site_checks.certificate_days_left(cert_dates, now)
+    service_answered = any(not isinstance(future.result(), Exception) for _, future in service_files)
+    Check = site_checks.CheckResult
+
+    def one(advice: site_checks.Advice | None) -> list[site_checks.Advice]:
+        return [advice] if advice else []
+
+    checks = [
+        Check("secret_keys", one(site_checks.check_secret_keys(keys))),
+        Check(
+            "service_files", one(site_checks.check_service_files(open_files)),
+            "" if service_answered else site_checks.SKIP_SERVICE_FILES,
         ),
-        site_checks.check_insecure_scripts(all_pages),
-        site_checks.check_certificate_expiry(
-            cert.result() if cert else None, datetime.now(timezone.utc), config.CERT_WARN_DAYS
+        Check("php_errors", one(site_checks.check_php_errors(all_pages))),
+        Check(
+            "php_version",
+            one(site_checks.check_php_version(
+                main_answer.headers, date.today(), config.PHP_SECURITY_EOL, config.PHP_DISTRO_SUPPORT
+            )),
+            "" if site_checks.php_version(main_answer.headers) else site_checks.SKIP_PHP_VERSION,
         ),
-        site_checks.check_closed_in_robots(robots_txt),
-        site_checks.check_noindex(main, main_answer.headers),
-        site_checks.check_https(https.result()),
-        site_checks.check_broken_pages(other_pages),
-        site_checks.check_empty_without_js(main_answer.body),
+        Check(
+            "insecure_scripts", one(site_checks.check_insecure_scripts(all_pages)),
+            "" if is_https else site_checks.SKIP_INSECURE_SCRIPTS,
+        ),
+        Check(
+            "certificate", one(site_checks.check_certificate_expiry(cert_dates, now, config.CERT_WARN_DAYS)),
+            "" if days_left is not None
+            else site_checks.SKIP_CERTIFICATE if not is_https else site_checks.SKIP_CERTIFICATE_UNKNOWN,
+            site_checks.PASSED["certificate"].format(days=days_left),
+        ),
+        Check("robots", one(site_checks.check_closed_in_robots(robots_txt))),
+        Check("noindex", one(site_checks.check_noindex(main, main_answer.headers))),
+        Check("https", one(site_checks.check_https(https.result()))),
+        Check(
+            "broken_pages", one(site_checks.check_broken_pages(other_pages)),
+            site_checks.SKIP_NO_LINKS if not links else "" if other_pages else site_checks.SKIP_LINKS_SILENT,
+        ),
+        Check("empty_without_js", one(site_checks.check_empty_without_js(main_answer.body))),
         # check_viewport (проверка 6) временно отключена по решению владельца (2026-11-12):
         # сайты с отдельной страницей для телефонов (lenta.ru) получали ложный совет.
-        site_checks.check_titles(all_pages),
-        site_checks.check_not_found(missing_status),
-        *site_checks.check_preview(main, image_url, image.result() if image else site_checks.IMAGE_UNKNOWN),
+        Check("titles", one(site_checks.check_titles(all_pages))),
+        Check(
+            "not_found", one(site_checks.check_not_found(missing_status)),
+            "" if missing_status is not None else site_checks.SKIP_NOT_FOUND,
+        ),
+        Check(
+            "preview", site_checks.check_preview(main, image_url, image_result),
+            site_checks.SKIP_PREVIEW if image_url and image_result == site_checks.IMAGE_UNKNOWN else "",
+        ),
     ]
+    advice = [item for check in checks for item in check.advice]
+    passed, skipped = site_checks.check_summary(checks)
     signals = mcp.site_signals([page for page in all_pages if page.status == 200] or [main], main_answer.body)
     platform = site_checks.detect_platform(main_url, main_answer.body, main_answer.headers)
+    signals.code = platform.kind == site_checks.CODE
+    if platform.kind == site_checks.WIX:
+        signals.wix_mcp = wix_mcp(main_url)  # один запрос — только сайтам на Wix
     files = offer_files(
         _site_file(llms_txt.result()), _site_file(llms_full.result()), has_sitemap, many_pages=bool(links),
         signals=signals, platform=platform, root=root,
@@ -351,6 +398,8 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
         "files": [asdict(offer) for offer in files],
         # сначала важное, потом возможное; внутри группы — порядок проверок
         "advice": [_advice_json(item) for item in sorted(found, key=lambda a: a.group != site_checks.IMPORTANT)],
+        "passed": passed,  # что в порядке — блок «Что в порядке» (этап 11.2)
+        "skipped": skipped,  # что проверить не удалось, с причиной — там же, серым
         "instruction": config.INSTRUCTION_NAME,  # имя инструкции в архиве — для подписи на странице
         "sitemap_partial_note": config.SITEMAP_PARTIAL_NOTE,  # пометка о неполной карте, {pages} — число страниц
         "almost_empty_note": config.ALMOST_EMPTY_NOTE,  # пометка, если файлы получились почти пустыми

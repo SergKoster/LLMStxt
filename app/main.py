@@ -1,4 +1,4 @@
-"""FastAPI-приложение: страница, POST /analyze, POST /generate, GET /status/{task_id}."""
+"""FastAPI-приложение: страница, POST /analyze, POST /generate, GET /status/{task_id}, POST /generate-mcp."""
 
 import asyncio
 import hashlib
@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import BackgroundTasks, FastAPI, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -100,9 +100,17 @@ class AnalyzeRequest(BaseModel):
 class GenerateRequest(BaseModel):
     url: str
     files: list[str] = [config.LLMS_FILE]  # что генерировать; по умолчанию — как в задании
-    mcp: dict | None = None  # ответы анкеты MCP-сервера, если он выбран (этап 8)
     # На чём сделан сайт — из ответа /analyze: {kind, name}. От неё зависит инструкция в архиве (этап 9.3)
     platform: Any = None  # любой тип: непонятное значение — «не знаем», а не ошибка запроса
+
+
+class GenerateMcpRequest(BaseModel):
+    """MCP-сервер — своя вкладка и своя генерация (этап 11)."""
+
+    url: str
+    mcp: Any = None  # ответы анкеты; проверяет mcp.parse_answers
+    platform: Any = None  # из ответа /analyze — для заготовок «внутри проекта»
+    js_only: Any = False  # текст сайта рисуют скрипты (из анализа) — предупреждение в инструкции
 
 
 def _platform(raw: Any) -> site_checks.Platform:
@@ -191,14 +199,6 @@ def start_generation(body: GenerateRequest, background: BackgroundTasks, request
     files = [name for name in config.AVAILABLE_FILES if name in body.files]
     if not files or set(body.files) - set(config.AVAILABLE_FILES):
         return _error(422, "Выберите, что сгенерировать.")
-    mcp_order = None
-    if config.MCP_FILE in files:
-        try:
-            answers = mcp.parse_answers(body.mcp)
-            mcp_order = tasks.McpOrder(answers, mcp.plan(answers))
-        except mcp.McpError as exc:
-            return _error(422, str(exc))
-
     user, site = _user(request), _site(url)
     try:
         limits.take(limits.GENERATE, user, site)
@@ -215,9 +215,29 @@ def start_generation(body: GenerateRequest, background: BackgroundTasks, request
         return _error(429, BUSY)
 
     background.add_task(
-        tasks.run_task, task_id, url, files, not scheme_given(body.url), mcp_order, _platform(body.platform)
+        tasks.run_task, task_id, url, files, not scheme_given(body.url), _platform(body.platform)
     )
     return {"task_id": task_id, "status": tasks.PROCESSING}
+
+
+@app.post("/generate-mcp")
+def generate_mcp(body: GenerateMcpRequest):
+    """Архив MCP-сервера — сразу в ответе: сайт не обходим, собираем из шаблонов за миллисекунды.
+
+    Попытки генерации не тратит (решение владельца 2026-11-21, этап 11, ответ 5); файлов на диске
+    не оставляет — после перезагрузки страница просто запрашивает архив заново.
+    """
+    try:
+        url = validate_url(body.url)
+    except UrlError as exc:
+        return _error(422, str(exc))
+    try:
+        answers = mcp.parse_answers(body.mcp)
+    except mcp.McpError as exc:
+        return _error(422, str(exc))
+    plan = mcp.plan(answers, _platform(body.platform))
+    name, data = mcp.build(url, answers, plan, js_only=body.js_only is True)
+    return Response(data, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @app.get("/status/{task_id}")
