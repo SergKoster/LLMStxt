@@ -27,6 +27,7 @@ const analyzeLoading = $("analyze-loading");
 const analyzeError = $("analyze-error");
 
 const result = $("result");
+const report = $("report");
 const tabs = [$("tab-check"), $("tab-mcp")];
 const noAdvice = $("no-advice");
 const reportToggle = $("report-toggle");
@@ -70,6 +71,11 @@ const mcpNote = $("mcp-note");
 const mcpReady = $("mcp-ready");
 
 let analysis = null; // ответ POST /analyze для текущего адреса
+let baseForm = null; // ответ GET /form: файлы и анкета до анализа (этап 13)
+let page = null; // что показано сейчас: analysis или baseForm
+let filesTouched = false; // человек сам менял галочки файлов — анализ их не перезаписывает
+const mcpTouched = new Set(); // вопросы анкеты, на которые человек ответил сам
+let mcpUrl = ""; // адрес, для которого собран архив MCP
 let fileRows = []; // {box, status} для каждого файла
 let chosen = []; // файлы, выбранные для текущей генерации
 let fileUrl = null;
@@ -104,10 +110,12 @@ function reveal(node, block = "nearest") {
 // Хранилища может не быть (приватный режим, запрет сайтам) — тогда страница просто не восстановится.
 
 function saveState() {
-  if (!analysis) return;
   const state = {
     url: input.value,
     analysis,
+    filesTouched,
+    mcpTouched: [...mcpTouched],
+    mcpUrl,
     tab: tabs.findIndex((tab) => tab.getAttribute("aria-selected") === "true"),
     files: checkedFiles(),
     mcp: mcpAnswers(),
@@ -174,15 +182,18 @@ function setAnalyzing(busy) {
   input.disabled = busy;
 }
 
+// Новый адрес или новый анализ: прежние генерации и отчёт — от старого сайта. Отмеченное человеком
+// (галочки, ответы анкеты) остаётся (этап 13).
 function resetResult() {
+  const hadAnalysis = analysis !== null;
   analysis = null;
   currentTask = null;
   generatedSelection = null;
   mcpGenerated = null;
-  result.hidden = true;
   setGenerating("idle");
   setMcpState("idle");
-  clearState();
+  if (hadAnalysis && baseForm) render(baseForm);
+  else if (hadAnalysis) result.hidden = true;
 }
 
 analyzeForm.addEventListener("submit", async (event) => {
@@ -190,6 +201,7 @@ analyzeForm.addEventListener("submit", async (event) => {
   const url = input.value.trim();
   const problem = checkUrl(url);
   resetResult();
+  saveState();
   setError(analyzeError, problem);
   if (problem) {
     reveal(analyzeError, "center");
@@ -210,7 +222,7 @@ analyzeForm.addEventListener("submit", async (event) => {
       return;
     }
     analysis = data;
-    showResult(data);
+    render(data);
     selectTab(0);
     saveState();
     reveal(result, "start");
@@ -222,9 +234,12 @@ analyzeForm.addEventListener("submit", async (event) => {
   }
 });
 
-// Адрес поменяли — результат анализа относится к старому сайту.
+// Адрес поменяли — анализ и готовые файлы относятся к старому сайту.
 input.addEventListener("input", () => {
-  if (analysis) resetResult();
+  if (analysis || currentTask || generatedSelection !== null || mcpGenerated !== null) {
+    resetResult();
+    saveState();
+  }
 });
 
 // --- Вкладки «Проверка сайта» и «MCP-сервер» (этап 11.1) ---
@@ -358,11 +373,29 @@ function checkedFiles() {
   return fileRows.filter((row) => row.box.checked).map((row) => row.box.value);
 }
 
-function showResult(data) {
-  showReport(data);
+// Ответы анкеты только на те вопросы, на которые человек ответил сам.
+function touchedMcpAnswers() {
+  const answers = mcpAnswers();
+  const kept = {};
+  for (const id of mcpTouched) {
+    if (id in answers) kept[id] = answers[id];
+    if (`${id}_other` in answers) kept[`${id}_other`] = answers[`${id}_other`];
+  }
+  return kept;
+}
+
+// Показать файлы, анкету и (после анализа) отчёт. data — ответ /analyze или /form (этап 13).
+function render(data) {
+  const keptFiles = filesTouched && fileRows.length ? checkedFiles() : null;
+  const keptMcp = mcpQuestions.length ? touchedMcpAnswers() : {};
+  page = data;
+  report.hidden = data !== analysis;
+  if (data === analysis) showReport(data);
   fileRows = [];
   filesList.replaceChildren(...data.files.map(fileRow));
+  if (keptFiles) for (const row of fileRows) row.box.checked = keptFiles.includes(row.box.value);
   buildMcpTab(data.mcp);
+  applyMcpAnswers(keptMcp);
   result.hidden = false;
 }
 
@@ -558,8 +591,10 @@ function markMissing() {
 
 function buildMcpTab(form) {
   mcpQuestions = form.questions;
+  const analyzed = form === analysis?.mcp;
   showOffer(form);
-  showWixGuide(form.wix);
+  mcpOffer.hidden = !analyzed; // до анализа нечего советовать (ответ владельца 1-A)
+  showWixGuide(analyzed ? form.wix : null);
   // Одна кнопка на всю анкету: все вопросы с вариантами — текстом для своей нейросети
   const aiHint = element("p", { className: "ai-note" }, [`${form.ai_note} `, copyButton(form.copy_button, form.ai_text)]);
   mcpForm.replaceChildren(aiHint, ...form.questions.map((question) => questionBlock(form, question)));
@@ -567,13 +602,21 @@ function buildMcpTab(form) {
   setMcpState("idle");
 }
 
-mcpGenerateForm.addEventListener("change", () => {
+// Какой вопрос анкеты затронул человек: name — «mcp-<вопрос>» или «mcp-<вопрос>-other»
+function touchQuestion(event) {
+  const name = event.target.name || "";
+  if (name.startsWith("mcp-")) mcpTouched.add(name.slice(4).replace(/-other$/, ""));
+}
+
+mcpGenerateForm.addEventListener("change", (event) => {
+  touchQuestion(event);
   updateShown();
   if (mcpForm.querySelector(".missing")) markMissing(); // ответили — рамка уходит
   updateMcpStale();
   saveState();
 });
-mcpGenerateForm.addEventListener("input", () => {
+mcpGenerateForm.addEventListener("input", (event) => {
+  touchQuestion(event);
   updateMcpStale();
   saveState();
 });
@@ -604,18 +647,19 @@ function setMcpState(state, text) {
   if (state === "error") reveal(mcpError, "center");
 }
 
-async function requestMcp(answers, quiet = false) {
+async function requestMcp(answers, url, quiet = false) {
   setMcpState("loading");
   try {
     const response = await fetch("/generate-mcp", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        url: analysis.url,
+        url,
         mcp: answers,
-        platform: analysis.platform, // для заготовок «внутри проекта»
-        js_only: Boolean(analysis.mcp.js_warning),
-        site_base: analysis.site_base || null, // корень домена или папка сайта (этап 12.1)
+        // всё ниже — из анализа; без анализа (этап 13) сервер считает по одному адресу
+        platform: analysis?.platform || null, // для заготовок «внутри проекта»
+        js_only: Boolean(analysis?.mcp.js_warning),
+        site_base: analysis?.site_base || null, // корень домена или папка сайта (этап 12.1)
       }),
     });
     if (!response.ok) {
@@ -634,8 +678,9 @@ async function requestMcp(answers, quiet = false) {
     mcpFileUrl = URL.createObjectURL(await response.blob());
     mcpDownload.href = mcpFileUrl;
     mcpDownload.download = name;
-    mcpNote.textContent = name.startsWith("site-mcp") ? analysis.mcp.plugin_note : analysis.mcp.archive_note;
+    mcpNote.textContent = name.startsWith("site-mcp") ? page.mcp.plugin_note : page.mcp.archive_note;
     mcpGenerated = JSON.stringify(answers);
+    mcpUrl = url;
     setMcpState("done");
     saveState();
     if (!quiet) reveal(mcpDone, "center");
@@ -645,16 +690,28 @@ async function requestMcp(answers, quiet = false) {
   }
 }
 
+// Адрес для генерации: после анализа — тот, что выбрал анализ (со схемой), до анализа — из поля.
+// null — адрес с ошибкой: текст ошибки уже показан в box.
+function generationUrl(box) {
+  if (analysis) return analysis.url;
+  const url = input.value.trim();
+  const problem = checkUrl(url);
+  setError(box, problem);
+  if (problem) reveal(box, "center");
+  return problem ? null : url;
+}
+
 mcpGenerateForm.addEventListener("submit", (event) => {
   event.preventDefault();
-  if (!analysis || mcpBusy) return;
+  if (mcpBusy) return;
   const missing = markMissing();
   if (missing.length) {
     setMcpState("error", MISSING_ANSWERS);
     reveal(missing[0], "center");
     return;
   }
-  requestMcp(mcpAnswers());
+  const url = generationUrl(mcpError);
+  if (url) requestMcp(mcpAnswers(), url);
 });
 
 // --- Генерация файлов ---
@@ -672,6 +729,7 @@ function updateStale() {
 }
 
 generateForm.addEventListener("change", () => {
+  filesTouched = true;
   updateStale();
   saveState();
 });
@@ -708,13 +766,13 @@ function offerFile(blob, partialPages, almostEmpty) {
   downloadLink.download = isArchive ? ARCHIVE_NAME : chosen[0];
   doneText.textContent = isArchive ? "Ваш архив готов" : "Ваш файл готов";
   // Один файл — короткая инструкция прямо здесь (решение владельца 2026-11-19, этап 9.3.5)
-  const single = isArchive ? null : analysis.files.find((file) => file.name === chosen[0]);
-  instructionNote.textContent = isArchive ? `Инструкция — в файле ${analysis.instruction} внутри архива.` : single?.howto || "";
+  const single = isArchive ? null : page.files.find((file) => file.name === chosen[0]);
+  instructionNote.textContent = isArchive ? `Инструкция — в файле ${page.instruction} внутри архива.` : single?.howto || "";
   instructionNote.hidden = !instructionNote.textContent;
   emptyNote.hidden = !almostEmpty;
-  emptyNote.textContent = almostEmpty ? analysis.almost_empty_note : "";
+  emptyNote.textContent = almostEmpty ? page.almost_empty_note : "";
   sitemapNote.hidden = !partialPages;
-  sitemapNote.textContent = partialPages ? analysis.sitemap_partial_note.replace("{pages}", partialPages) : "";
+  sitemapNote.textContent = partialPages ? page.sitemap_partial_note.replace("{pages}", partialPages) : "";
   setGenerating("done");
   saveState();
   reveal(doneBox, "center");
@@ -759,12 +817,13 @@ async function poll(taskId) {
 
 generateForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (!analysis) return;
   const files = checkedFiles();
   if (!files.length) {
     setGenerating("error", "Выберите, что сгенерировать.");
     return;
   }
+  const url = generationUrl(generateError);
+  if (!url) return;
 
   chosen = files;
   generatedSelection = selection();
@@ -774,11 +833,11 @@ generateForm.addEventListener("submit", async (event) => {
     const response = await fetch("/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      // адрес уже со схемой, которую выбрал анализ
+      // после анализа адрес уже со схемой, которую он выбрал; до анализа схему выберет генерация
       body: JSON.stringify({
-        url: analysis.url,
+        url,
         files,
-        platform: analysis.platform, // от неё зависит инструкция в архиве (этап 9.3)
+        platform: analysis?.platform || null, // от неё зависит инструкция в архиве (этап 9.3)
       }),
     });
     const data = await response.json();
@@ -798,11 +857,17 @@ generateForm.addEventListener("submit", async (event) => {
 
 function restore() {
   const state = loadState();
-  if (!state || !state.analysis) return;
+  if (!state) {
+    if (baseForm) render(baseForm);
+    return;
+  }
   try {
-    input.value = state.url;
-    analysis = state.analysis;
-    showResult(analysis);
+    input.value = state.url || "";
+    analysis = state.analysis || null;
+    filesTouched = Boolean(state.filesTouched);
+    for (const id of state.mcpTouched || []) mcpTouched.add(id);
+    if (!analysis && !baseForm) return; // показывать нечего: список до анализа не загрузился
+    render(analysis || baseForm);
     selectTab(state.tab === 1 ? 1 : 0);
     for (const row of fileRows) row.box.checked = state.files.includes(row.box.value);
     applyMcpAnswers(state.mcp || {});
@@ -814,12 +879,25 @@ function restore() {
       poll(state.task); // идёт — ждём дальше; готова — сразу берём файл; удалена — покажем ошибку
     }
     // Архив MCP на сервере не хранится — собираем заново с теми же ответами (это мгновенно)
-    if (state.mcpGenerated) requestMcp(JSON.parse(state.mcpGenerated), true);
+    if (state.mcpGenerated) requestMcp(JSON.parse(state.mcpGenerated), state.mcpUrl || analysis?.url || input.value.trim(), true);
   } catch {
     // сохранённое не подошло (например, от старой версии страницы) — начинаем с чистой страницы
     clearState();
+    analysis = null;
     resetResult();
+    if (baseForm) render(baseForm);
   }
 }
 
-restore();
+// Файлы и анкета до анализа (этап 13). Не загрузились — страница работает как раньше: после анализа.
+async function start() {
+  try {
+    const response = await fetch("/form");
+    if (response.ok) baseForm = await response.json();
+  } catch {
+    // без списка до анализа
+  }
+  restore();
+}
+
+start();

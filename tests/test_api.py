@@ -177,3 +177,79 @@ def test_too_many_tasks(client, monkeypatch):
     tasks.create_task()
     response = client.post("/generate", json={"url": "https://example.com"})
     assert response.status_code == 429
+
+
+# --- отчёт.txt и список до анализа (этап 13) ---
+
+REPORT_RESULT = {
+    "url": "https://example.com/",
+    "advice": [
+        {"title": "Сайт закрыт от поисковиков", "details": ["Файл robots.txt запрещает обход.", "Уберите строку."],
+         "code": "", "group": "important"},
+        {"title": "Нет описания", "details": ["Добавьте описание."], "code": '<meta name="description">\n<meta name="x">',
+         "group": "possible"},
+    ],
+    "passed": ["Сайт открывается по https"],
+    "skipped": ["Срок сертификата не проверили: нет ответа"],
+}
+
+
+def test_report_text_has_every_check():
+    from datetime import date
+
+    from app import analysis
+
+    text = analysis.report_text(REPORT_RESULT, date(2026, 11, 22))
+    assert text.startswith("Отчёт о проверке сайта https://example.com/\r\nДата проверки: 22.11.2026\r\n")
+    for part in ("=== Важно исправить (1) ===", "1. Сайт закрыт от поисковиков", "Уберите строку.",
+                 "=== Возможно, стоит поправить (1) ===", "Код:\r\n<meta name=\"description\">\r\n<meta name=\"x\">",
+                 "=== Что в порядке (1) ===", "- Сайт открывается по https",
+                 "=== Не проверили (1) ===", "- Срок сертификата не проверили: нет ответа"):
+        assert part in text
+    empty = analysis.report_text({**REPORT_RESULT, "advice": []}, date(2026, 11, 22))
+    assert "Проблем не нашли." in empty and "Важно исправить" not in empty
+
+
+def test_only_report_needs_no_crawl(client, monkeypatch):
+    from app import analysis
+
+    def no_crawl(*args, **kwargs):
+        raise AssertionError("обход сайта для отчёта не нужен")
+
+    monkeypatch.setattr(tasks, "generate", no_crawl)
+    monkeypatch.setattr(analysis, "analyze", lambda url, guess_scheme=False: REPORT_RESULT)
+    status = start(client, [config.REPORT_FILE])
+    assert "filename*=utf-8''%D0%BE%D1%82%D1%87%D1%91%D1%82.txt" in status.headers["content-disposition"]
+    assert status.content.decode("utf-8").startswith("Отчёт о проверке сайта https://example.com/")
+
+
+def test_report_goes_into_archive_with_instruction(client, monkeypatch):
+    from app import analysis
+
+    monkeypatch.setattr(tasks, "generate", fake_generate)
+    monkeypatch.setattr(analysis, "analyze", lambda url, guess_scheme=False: REPORT_RESULT)
+    status = start(client, [config.REPORT_FILE, "llms.txt"])
+    with zipfile.ZipFile(io.BytesIO(status.content)) as archive:
+        assert archive.namelist() == ["llms.txt", config.REPORT_FILE, config.INSTRUCTION_NAME]
+        assert "Сайт закрыт от поисковиков" in archive.read(config.REPORT_FILE).decode("utf-8")
+        assert config.FILE_ABOUT[config.REPORT_FILE] in archive.read(config.INSTRUCTION_NAME).decode("utf-8")
+
+
+def test_report_fails_with_analysis_error_text(client, monkeypatch):
+    from app import analysis
+
+    def blocked(url, guess_scheme=False):
+        raise analysis.AnalysisError("Сайт защищён.")
+
+    monkeypatch.setattr(analysis, "analyze", blocked)
+    status = start(client, [config.REPORT_FILE])
+    assert status.json() == {"status": "error", "error": "Сайт защищён."}
+
+
+def test_base_form_lists_files_without_marks(client):
+    data = client.get("/form").json()
+    assert [item["name"] for item in data["files"]] == list(config.AVAILABLE_FILES)
+    assert not any(item["recommended"] or item["reason"] for item in data["files"])
+    report = data["files"][-1]
+    assert report["name"] == config.REPORT_FILE and "нейросет" in report["howto"]
+    assert data["mcp"]["questions"] and data["instruction"] == config.INSTRUCTION_NAME

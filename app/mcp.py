@@ -625,6 +625,8 @@ class Plan:
     source: str  # wordpress (база WordPress) / wpapi (API WordPress, закрыт — страницы) / pages
     prompts: bool  # отдать промпты для нейросети пользователя
     project: list[str] = field(default_factory=list)  # заготовки «внутри проекта»: supabase / vercel / netlify
+    # сайт на своём коде, платформа не известна: заготовок нет, в промптах — перенести сервер в проект (этап 13)
+    adapt: bool = False
 
 
 _PROJECT_BY_NAME = {"Lovable": ["supabase"], "Vercel": ["vercel"], "Netlify": ["netlify"]}
@@ -640,10 +642,10 @@ def plan(answers: Answers, platform: site_checks.Platform | None = None) -> Plan
         source = "wpapi"
     else:
         source = "pages"
-    project = []
-    if answers.ai and platform.kind == site_checks.CODE:
-        project = _PROJECT_BY_NAME.get(platform.name, ["supabase", "vercel", "netlify"])
-    return Plan(answers.run, source, answers.ai, project)
+    # Заготовка — одна и только для точно известной платформы (ответ владельца 4-A, этап 13)
+    code_site = answers.ai and platform.kind == site_checks.CODE
+    project = _PROJECT_BY_NAME.get(platform.name, []) if code_site else []
+    return Plan(answers.run, source, answers.ai, project, adapt=code_site and not project)
 
 
 # --- Сборка файлов сервера ---
@@ -841,6 +843,11 @@ def prompts_text(site_url: str, answers: Answers, plan_: Plan) -> str:
         base += (
             f" В папке {PROJECT_DIR} — та же программа, оформленная как функция проекта ({where}). "
             "Если мой сайт работает на одной из этих платформ, удобнее встроить сервер в проект."
+        )
+    elif plan_.adapt:
+        base += (
+            " Если мой проект умеет запускать серверные функции (например, Supabase, Vercel или Netlify), "
+            "можно встроить этот сервер в проект как функцию с адресом /mcp."
         )
     parts = [
         "Как пользоваться: откройте проект сайта в своей нейросети (ChatGPT, Claude, Cursor, Lovable…), "

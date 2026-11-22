@@ -12,9 +12,10 @@ OUTPUT_DIR = Path(os.getenv("LLMS_OUTPUT_DIR", Path(tempfile.gettempdir()) / "ll
 LLMS_FILE = "llms.txt"
 FULL_FILE = "llms-full.txt"
 SITEMAP_FILE = "sitemap.xml"
+REPORT_FILE = "отчёт.txt"  # все проверки сайта текстом — для своей нейросети (этап 13, ответ владельца 3-B)
 # Этап 8: MCP-сервер; с этапа 11 — на своей вкладке и в своей генерации (POST /generate-mcp), не в списке файлов
 MCP_FILE = "MCP-сервер"
-AVAILABLE_FILES = (LLMS_FILE, FULL_FILE, SITEMAP_FILE)  # в этом порядке файлы лежат в архиве
+AVAILABLE_FILES = (LLMS_FILE, FULL_FILE, SITEMAP_FILE, REPORT_FILE)  # в этом порядке файлы лежат в архиве
 CRAWL_FILES = (LLMS_FILE, FULL_FILE, SITEMAP_FILE)  # для них нужен обход сайта (llms-gen)
 ARCHIVE_NAME = "llms.zip"  # отдаётся, когда выбрано больше одного файла
 INSTRUCTION_NAME = "ИНСТРУКЦИЯ.txt"  # кладётся в архив рядом с файлами
@@ -34,6 +35,8 @@ FILE_ABOUT = {
         "Карта сайта для поисковиков (Яндекс, Google): список страниц, по которому поисковик "
         "быстрее находит все страницы сайта."
     ),
+    # Черновик агента (docs/TASKS.md, этап 13)
+    REPORT_FILE: "Все проверки сайта одним текстом: что нашли, что в порядке и что проверить не удалось.",
     # Черновик агента (docs/TASKS.md, этап 8; этап 11 — MCP теперь можно и вне сайта)
     MCP_FILE: (
         "Через него ChatGPT, Claude и другие ассистенты берут с вашего сайта свежие данные: товары, "

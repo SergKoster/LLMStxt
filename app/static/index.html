@@ -26,14 +26,14 @@
     </form>
     <p id="analyze-error" class="error" role="alert" hidden></p>
 
-    <div id="result" hidden>
+    <div id="result" hidden><!-- вкладки видны сразу, как только пришёл GET /form (этап 13) -->
       <div class="tabs" role="tablist" aria-label="Результат">
         <button id="tab-check" class="tab" type="button" role="tab" aria-selected="true" aria-controls="panel-check">Проверка сайта</button>
         <button id="tab-mcp" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-mcp" tabindex="-1">MCP-сервер</button>
       </div>
 
       <section id="panel-check" class="panel" role="tabpanel" aria-labelledby="tab-check">
-        <section id="report">
+        <section id="report" hidden>
           <p id="no-advice" hidden>Серьёзных проблем не найдено</p>
           <button id="report-toggle" class="toggle" type="button" aria-expanded="true" aria-controls="advice" hidden>
             Что стоит поправить на сайте <span id="advice-count"></span>
@@ -75,7 +75,7 @@
       </section>
 
       <section id="panel-mcp" class="panel" role="tabpanel" aria-labelledby="tab-mcp" hidden>
-        <p id="mcp-offer" class="offer"></p>
+        <p id="mcp-offer" class="offer" hidden></p>
         <div id="wix-guide" class="guide" hidden></div>
         <p id="mcp-warning" class="warning" hidden></p>
         <form id="mcp-generate-form" novalidate>

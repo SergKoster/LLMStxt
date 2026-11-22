@@ -11,8 +11,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urljoin
 
-from app import config, instructions
-from app.generator import GenerationError, generate
+from datetime import date
+
+from app import analysis, config, instructions
+from app.generator import GenerationError, Produced, generate
 from app.site_checks import Platform
 
 log = logging.getLogger("llms.tasks")
@@ -50,6 +52,7 @@ _RESULTS = (
     (".txt", config.LLMS_FILE),
     (".full.txt", config.FULL_FILE),
     (".sitemap.xml", config.SITEMAP_FILE),
+    (".report.txt", config.REPORT_FILE),
     (".zip", config.ARCHIVE_NAME),
 )
 _SUFFIX_BY_FILE = {name: suffix for suffix, name in _RESULTS}
@@ -155,6 +158,28 @@ def _finish(
             task.almost_empty = almost_empty
 
 
+REPORT_WAIT_SECONDS = 60  # сколько ждать свободного места для анализа, если сервис занят
+
+
+def make_report(url: str, work_dir: Path, guess_scheme: bool) -> Path:
+    """отчёт.txt: сайт проверяется заново (данным со страницы не верим), текст — analysis.report_text."""
+    until = time.time() + REPORT_WAIT_SECONDS
+    while True:
+        try:
+            result = analysis.analyze(url, guess_scheme=guess_scheme)
+            break
+        except analysis.AnalysisError as exc:
+            raise GenerationError(str(exc)) from None
+        except analysis.Busy:
+            if time.time() > until:
+                raise GenerationError(analysis.BUSY) from None
+            time.sleep(2)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    path = work_dir / "report.txt"
+    path.write_text(analysis.report_text(result, date.today()), encoding="utf-8", newline="")
+    return path
+
+
 def run_task(
     task_id: str,
     url: str,
@@ -170,9 +195,14 @@ def run_task(
     with _slots:
         try:
             want_sitemap = config.SITEMAP_FILE in files
-            produced = generate(
-                url, work_dir, full=config.FULL_FILE in files, guess_scheme=guess_scheme, sitemap=want_sitemap
-            )
+            if any(name in config.CRAWL_FILES for name in files):
+                produced = generate(
+                    url, work_dir, full=config.FULL_FILE in files, guess_scheme=guess_scheme, sitemap=want_sitemap
+                )
+            else:
+                produced = Produced()  # только отчёт: обход сайта не нужен
+            if config.REPORT_FILE in files:
+                produced[config.REPORT_FILE] = make_report(url, work_dir, guess_scheme)
             sitemap_partial = produced.sitemap_partial if want_sitemap else None
             root = urljoin(produced.site_url or url, "/")  # схему могла выбрать генерация
             _pack(task_id, produced, files, sitemap_partial, platform, root)

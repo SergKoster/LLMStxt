@@ -34,8 +34,16 @@ def _upload(name: str, platform: Platform, url: str) -> str:
     )
 
 
+# Что делать с отчётом (этап 13, черновик агента)
+REPORT_HOWTO = (
+    "Отправьте файл своей нейросети (ChatGPT, Claude, Cursor…) и попросите помочь исправить то, что нашли."
+)
+
+
 def howto(name: str, platform: Platform, root: str) -> str:
     """Куда положить файл name на этом сайте. Для MCP-сервера — пусто: у него своя инструкция."""
+    if name == config.REPORT_FILE:
+        return REPORT_HOWTO
     if name not in config.CRAWL_FILES:
         return ""
     url = root + name

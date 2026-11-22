@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import analysis, config, limits, mcp, site_checks, tasks
+from app import analysis, config, limits, mcp, probe, site_checks, tasks
 from app.cleanup import cleanup_loop
 from app.validation import UrlError, scheme_given, validate_url
 
@@ -236,10 +236,19 @@ def generate_mcp(body: GenerateMcpRequest):
         answers = mcp.parse_answers(body.mcp)
     except mcp.McpError as exc:
         return _error(422, str(exc))
+    if not scheme_given(body.url) and not body.site_base:
+        # Без анализа (этап 13): схему не выбрал никто — один запрос к сайту: https или http
+        url = probe.pick_scheme(url) or url
     plan = mcp.plan(answers, _platform(body.platform))
     base = mcp.accept_base(body.site_base, url)
     name, data = mcp.build(url, answers, plan, js_only=body.js_only is True, base=base)
     return Response(data, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.get("/form")
+def base_form():
+    """Файлы и анкета MCP до анализа — обе вкладки доступны сразу (этап 13)."""
+    return analysis.base_form()
 
 
 @app.get("/status/{task_id}")

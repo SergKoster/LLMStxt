@@ -223,11 +223,18 @@ def test_plan(changes, method, source):
 
 
 @pytest.mark.parametrize("name, project", [
-    ("Lovable", ["supabase"]), ("Vercel", ["vercel"]), ("", ["supabase", "vercel", "netlify"]),
+    ("Lovable", ["supabase"]), ("Vercel", ["vercel"]), ("Netlify", ["netlify"]), ("", []),
 ])
 def test_project_templates_only_for_code_sites_with_ai(name, project):
+    """Одна заготовка и только для известной платформы (ответ владельца 4-A, этап 13)."""
     parsed = mcp.parse_answers(answers(ai="yes"))
-    assert mcp.plan(parsed, site_checks.Platform(site_checks.CODE, name)).project == project
+    found = mcp.plan(parsed, site_checks.Platform(site_checks.CODE, name))
+    assert found.project == project and found.adapt == (not project)
+    if not project:
+        text = mcp.prompts_text("https://example.com/", parsed, found)
+        assert "встроить этот сервер в проект" in text and mcp.PROJECT_DIR not in text
+        name_, data = mcp.build("https://example.com/", parsed, found)
+        assert not any(mcp.PROJECT_DIR in item for item in zipfile.ZipFile(io.BytesIO(data)).namelist())
     assert mcp.plan(parsed, site_checks.Platform(site_checks.WORDPRESS, "WordPress")).project == []
     assert mcp.plan(mcp.parse_answers(answers()), site_checks.Platform(site_checks.CODE, name)).project == []
 
@@ -489,3 +496,12 @@ def test_generate_mcp_uses_site_base_from_analysis(client):
     response = client.post("/generate-mcp", json={
         "url": "https://example.com/blog/post", "mcp": answers(), "site_base": "https://other.example/blog/"})
     assert js_settings_of(unzip(response)[mcp.WORKER_FILE])["site_url"] == "https://example.com/"  # чужой — не верим
+
+
+def test_generate_mcp_without_analysis_picks_scheme(client, monkeypatch):
+    """До анализа (этап 13): адрес без схемы — один запрос к сайту решает, https или http."""
+    from app import probe
+
+    monkeypatch.setattr(probe, "pick_scheme", lambda url: url.replace("https://", "http://"))
+    response = client.post("/generate-mcp", json={"url": "example.com/shop/", "mcp": answers()})
+    assert js_settings_of(unzip(response)[mcp.WORKER_FILE])["site_url"] == "http://example.com/shop/"

@@ -133,11 +133,60 @@ def offer_files(
         sitemap = FileOffer(config.SITEMAP_FILE, True, NO_SITEMAP, "")
     else:
         sitemap = FileOffer(config.SITEMAP_FILE, False, NO_SITEMAP_ONE_PAGE, "")
-    offers = [llms, full, sitemap]  # MCP-сервер — на своей вкладке (этап 11), пометка — mcp.form
+    report = FileOffer(config.REPORT_FILE, False, "", "")  # без пометок: решает сам человек (этап 13)
+    offers = [llms, full, sitemap, report]  # MCP-сервер — на своей вкладке (этап 11), пометка — mcp.form
     for offer in offers:
         offer.about = instructions.about(offer.name, platform, root)
         offer.howto = instructions.note(offer.name, platform, root)
     return offers
+
+
+def base_form() -> dict:
+    """Что показать до анализа (этап 13, ответы владельца 1-A и 2-B): файлы без пометок и анкета MCP
+    без подставленного по сайту — пометку MCP, гайд Wix и предупреждения страница не показывает."""
+    platform = site_checks.Platform()
+    files = [
+        FileOffer(name, False, "", instructions.about(name, platform, ""), instructions.note(name, platform, ""))
+        for name in config.AVAILABLE_FILES
+    ]
+    return {
+        "files": [asdict(offer) for offer in files],
+        "mcp": mcp.form(mcp.Signals()),
+        "instruction": config.INSTRUCTION_NAME,
+        "sitemap_partial_note": config.SITEMAP_PARTIAL_NOTE,
+        "almost_empty_note": config.ALMOST_EMPTY_NOTE,
+    }
+
+
+# Заголовки групп — как на странице (index.html)
+REPORT_GROUPS = (
+    (site_checks.IMPORTANT, "Важно исправить"),
+    (site_checks.POSSIBLE, "Возможно, стоит поправить"),
+)
+
+
+def report_text(result: dict, day: date) -> str:
+    """отчёт.txt: все проверки из ответа анализа полными текстами (этап 13). Переносы — CRLF."""
+    lines = [f"Отчёт о проверке сайта {result['url']}", f"Дата проверки: {day.strftime('%d.%m.%Y')}", ""]
+    advice = result["advice"]
+    if not advice:
+        lines += ["Проблем не нашли.", ""]
+    for group, title in REPORT_GROUPS:
+        items = [item for item in advice if item["group"] == group]
+        if not items:
+            continue
+        lines += [f"=== {title} ({len(items)}) ===", ""]
+        for number, item in enumerate(items, 1):
+            lines.append(f"{number}. {item['title']}")
+            for part in item["details"]:
+                lines += part.splitlines()  # все переносы — CRLF, как в остальном файле
+            if item["code"]:
+                lines += ["Код:", *item["code"].splitlines()]
+            lines.append("")
+    for title, items in (("Что в порядке", result["passed"]), ("Не проверили", result["skipped"])):
+        if items:
+            lines += [f"=== {title} ({len(items)}) ===", *[f"- {text}" for text in items], ""]
+    return "\r\n".join(lines).rstrip() + "\r\n"
 
 
 def wix_mcp(main_url: str) -> str:
