@@ -106,6 +106,11 @@ PHP_DISTRO_SUPPORT = {
 # --- Защита сервера ---
 MAX_URL_LENGTH = 2000
 ALLOWED_PORTS = (80, 443)  # сайты на других портах не принимаем (решение владельца 2026-11-17)
+# Стенд проверки MCP (этап 15, tests/live/): свои тестовые сайты с адресами *.qa.test во
+# внутренней сети Docker. Пусто (по умолчанию) — такие адреса не пускаем, как любые локальные.
+# Принимается только имя в зарезервированном для тестов домене .test.
+_test_hosts = os.getenv("LLMS_TEST_HOSTS", "").strip().lower().strip(".")
+TEST_HOSTS = _test_hosts if _test_hosts.endswith(".test") or _test_hosts == "test" else ""
 MAX_CONCURRENT_GENERATIONS = 2  # сколько llms-gen работают одновременно
 LLMS_GEN_MEMORY_BYTES = 300 * 1024 * 1024  # предел памяти одного llms-gen (Linux, sandbox/sitecustomize.py)
 MAX_ACTIVE_TASKS = 10  # сколько задач может ждать и выполняться; дальше — отказ

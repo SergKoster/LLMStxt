@@ -72,7 +72,9 @@ function mcp_wpapi_lines($items, $config, $withExcerpt = true)
 /** Товары из Store API WooCommerce (без ключей) или null, если его нет. */
 function mcp_wpapi_products($config, $query, $limit)
 {
-    $params = array('per_page' => $limit);
+    // Как в самом WooCommerce: без поиска — товары, видимые в каталоге, с поиском — видимые в поиске;
+    // «скрытые» (видимость «Скрыто») не отдаём. По умолчанию Store API отдаёт и их (этап 15).
+    $params = array('per_page' => $limit, 'catalog_visibility' => $query !== '' ? 'search' : 'catalog');
     if ($query !== '') {
         $params['search'] = $query;
     }

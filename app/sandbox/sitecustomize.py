@@ -47,10 +47,23 @@ def _is_public(address: str) -> bool:
     return ip.is_global and not ip.is_multicast
 
 
+# Стенд проверки MCP (этап 15): копия правила config.TEST_HOSTS / validation.is_test_host
+_TEST_HOSTS = os.environ.get("LLMS_TEST_HOSTS", "").strip().lower().strip(".")
+if not (_TEST_HOSTS.endswith(".test") or _TEST_HOSTS == "test"):
+    _TEST_HOSTS = ""
+
+
+def _is_test_host(host) -> bool:
+    name = (host.decode() if isinstance(host, bytes) else str(host or "")).lower().rstrip(".")
+    return bool(_TEST_HOSTS) and (name == _TEST_HOSTS or name.endswith("." + _TEST_HOSTS))
+
+
 def _guarded_getaddrinfo(host, port, *args, **kwargs):
     if port not in ALLOWED_PORTS:
         raise socket.gaierror(socket.EAI_NONAME, "llms-sandbox: порт не разрешён")
     infos = _original_getaddrinfo(host, port, *args, **kwargs)
+    if infos and _is_test_host(host):
+        return infos
     if not infos or not all(_is_public(info[4][0]) for info in infos):
         raise socket.gaierror(socket.EAI_NONAME, "llms-sandbox: адрес во внутренней сети")
     return infos

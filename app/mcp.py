@@ -710,6 +710,7 @@ def server_config(site_url: str, answers: Answers, source: str = "pages") -> dic
         "hidden_paths": answers.hidden_paths,
         "allowed_origins": [],
         "rate_limit_per_minute": RATE_LIMIT_PER_MINUTE,
+        "log_calls": False,  # журнал вызовов (OWASP MCP08), включает владелец (ответ 6-B, этап 15)
         "server_version": SERVER_VERSION,
         "generated": date.today().isoformat(),
     }

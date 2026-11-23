@@ -97,3 +97,47 @@ def test_non_standard_port_is_refused(url):
 @pytest.mark.parametrize("url", ["https://example.com:443", "http://example.com:80", "https://example.com:80"])
 def test_standard_ports_are_allowed(url):
     assert validate_url(url) == url
+
+
+# --- Стенд проверки MCP (этап 15): адреса *.qa.test только с переключателем ---
+
+def _private_dns(monkeypatch):
+    import socket
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, *a, **k: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.18.0.5", port))])
+
+
+def test_test_host_blocked_by_default(monkeypatch):
+    from app import config
+
+    _private_dns(monkeypatch)
+    monkeypatch.setattr(config, "TEST_HOSTS", "")
+    with pytest.raises(UrlError) as error:
+        validate_url("http://shop.qa.test/")
+    assert str(error.value) == LOCAL_NETWORK
+
+
+def test_test_host_allowed_with_switch(monkeypatch):
+    from app import config
+
+    _private_dns(monkeypatch)
+    monkeypatch.setattr(config, "TEST_HOSTS", "qa.test")
+    assert validate_url("http://shop.qa.test/tenant/") == "http://shop.qa.test/tenant/"
+    with pytest.raises(UrlError):  # другие внутренние имена — по-прежнему нельзя
+        validate_url("http://intranet.example.com/")
+
+
+@pytest.mark.parametrize("value, expected", [("qa.test", "qa.test"), (".QA.test.", "qa.test"),
+                                             ("example.com", ""), ("", ""), ("evil.test.com", "")])
+def test_test_hosts_only_in_reserved_domain(monkeypatch, value, expected):
+    import importlib
+
+    from app import config
+
+    monkeypatch.setenv("LLMS_TEST_HOSTS", value)
+    try:
+        assert importlib.reload(config).TEST_HOSTS == expected
+    finally:
+        monkeypatch.delenv("LLMS_TEST_HOSTS")
+        importlib.reload(config)

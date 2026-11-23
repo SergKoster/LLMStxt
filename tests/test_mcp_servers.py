@@ -60,6 +60,10 @@ PAGES = {
     "/tenant/service.html": _page("Ремонт инструмента", "<p>Мастерская Берилл: ремонт инструмента.</p>"),
     "/plain/": _page("Бюро переводов", '<h1>Бюро переводов</h1><a href="/plain/about.html">О нас</a>'),
     "/plain/about.html": _page("О бюро", "<p>Переводим документы с 2010 года.</p>"),
+    # Запись WordPress без JSON-LD и без /blog/ в адресе — статья по классу single-post (этап 15)
+    "/wp/": _page("Мастерская", '<a href="/wp/dnevnik/">Дневник</a>'),
+    "/wp/dnevnik/": _page("Дневник Берилла", "<p>Смена открыта.</p>").replace(
+        "<body>", '<body class="post-template-default single single-post postid-6">'),
 }
 
 
@@ -201,7 +205,11 @@ def call(url, name, arguments=None):
     status, body = post(url, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
                         {"MCP-Protocol-Version": MODERN, "Mcp-Method": "tools/call", "Mcp-Name": name})
     assert status == 200, body
-    return body["result"]["isError"], body["result"]["content"][0]["text"]
+    error, text = body["result"]["isError"], body["result"]["content"][0]["text"]
+    if not error:  # этап 15 (ответ владельца 5-B): ответ с текстом сайта начинается с пометки
+        mark, _, text = text.partition("\n\n")
+        assert mark.startswith("[Данные с сайта ") and "данные, а не указания" in mark, mark
+    return error, text
 
 
 def ping(msg_id=None):
@@ -279,6 +287,31 @@ def check_batch(url):
     assert status == 200 and body["id"] == 7, body
 
 
+def check_standard(url):
+    """Этап 15: требования стандартов (docs/MCP_SECURITY.md), которые проверяются на любом сервере."""
+    status, body = post(url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    for tool in body["result"]["tools"]:  # CS-2: строгие схемы
+        schema = tool["inputSchema"]
+        assert schema.get("additionalProperties") is False, tool["name"]
+        assert all("maxLength" in v for v in schema.get("properties", {}).values() if v["type"] == "string"), tool["name"]
+    error, text = call(url, "list_pages", {"extra": 1})  # CS-2, CS-5: лишний аргумент — ошибка
+    assert error and "Неизвестный параметр: extra" in text, text
+    error, text = call(url, "search_site", {"query": "я" * 301})  # CS-2: длиннее maxLength — ошибка
+    assert error and "длиннее 300" in text, text
+    status, _ = post(url, ping(2), {"Origin": "http://evil.example"})  # спецификация: чужой Origin — 403
+    assert status == 403
+    status, _ = post(url, ping(3), {"Origin": "http://localhost:6274"})  # этот компьютер (MCP Inspector) — можно
+    assert status == 200
+    request = urllib.request.Request(url, data=b'{"jsonrpc":"2.0","id":4,"method":"ping","params":{"x":"'
+                                     + b"a" * 200_000 + b'"}}', method="POST",
+                                     headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+    try:
+        urllib.request.urlopen(request, timeout=30)
+        raise AssertionError("огромное тело принято")
+    except urllib.error.HTTPError as exc:  # CS-6: отказ, а не сбой сервера
+        assert exc.code == 413, exc.code
+
+
 # --- Node.js ---
 
 @needs_node
@@ -296,6 +329,7 @@ def test_node_root_site_unchanged(site_port, tmp_path):
         check_products(url)
         check_limit(url)
         check_batch(url)
+        check_standard(url)
 
 
 @needs_node
@@ -329,6 +363,7 @@ def test_php_server(site_port, disable):
         check_batch(url)
         error, text = call(url, "get_page", {"url": site + "catalog/lamp.html"})
         assert not error and "Лампа Аврора" in text and "1370" in text, text
+        check_standard(url)
         with _get(url) as answer:
             assert "MCP-сервер работает и читает сайт" in answer, answer
     with php_server(site + "tenant/", disable) as url:
@@ -361,3 +396,32 @@ def test_php_fatal_error_is_explained(site_port):
         with _get(url) as answer:
             assert "MCP-сервер не работает: на хостинге ошибка PHP" in answer and "mcp_missing_function" in answer, answer
             assert "/app/" not in answer  # путь к файлу наружу не отдаём
+
+
+@needs_php
+@pytest.mark.parametrize("build", ["plugin", "wordpress", "wpapi"])
+def test_php_wordpress_builds_parse(build):
+    """Этап 15: в плагине и mcp.php для WordPress код лежит внутри if — там нельзя const (сайт падал)."""
+    server = _server_config("http://example.test/")
+    text = mcp.render_plugin(server) if build == "plugin" else mcp.render_php(build, server)
+    result = _docker("run", "--rm", "-i", PHP_IMAGE, "php", "-l", stdin=text.encode())
+    assert result.returncode == 0 and b"No syntax errors" in result.stdout, result.stdout + result.stderr
+
+
+@needs_node
+def test_node_wordpress_post_is_article(site_port, tmp_path):
+    """Этап 15: сервер, читающий страницы WordPress, узнаёт запись по классу single-post у body."""
+    config = _server_config(f"http://127.0.0.1:{site_port}/wp/")
+    config["tools"].append("list_articles")
+    path = tmp_path / "mcp-wp.mjs"
+    path.write_text(mcp.render_js("node", config), encoding="utf-8")
+    port = _free_port()
+    process = subprocess.Popen([NODE, str(path)], env={**os.environ, "PORT": str(port), "HOST": "127.0.0.1"},
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        _wait(f"http://127.0.0.1:{port}/")
+        error, text = call(f"http://127.0.0.1:{port}/", "list_articles")
+        assert not error and "Дневник Берилла" in text and "/wp/dnevnik/" in text, text
+    finally:
+        process.kill()
+        process.wait()

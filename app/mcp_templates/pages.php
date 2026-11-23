@@ -194,8 +194,13 @@ function mcp_parse_page($url, $html)
 {
     $title = preg_match('~<title[^>]*>(.*?)</title>~is', $html, $m) ? trim(preg_replace('~\s+~u', ' ', html_entity_decode($m[1], ENT_QUOTES, 'UTF-8'))) : '';
     $isArticle = (bool)preg_match('~"@type"\s*:\s*"(Article|BlogPosting|NewsArticle)"~', $html)
-        || (bool)preg_match('~/(blog|news|novosti|stati|statya|articles?|journal|zhurnal)/.+~i', (string)parse_url($url, PHP_URL_PATH));
+        || (bool)preg_match('~/(blog|news|novosti|stati|statya|articles?|journal|zhurnal)/.+~i', (string)parse_url($url, PHP_URL_PATH))
+        // запись блога без JSON-LD: og:type article (SEO-плагины) или класс single-post у body (WordPress)
+        || (bool)preg_match('~<meta[^>]+property=["\']og:type["\'][^>]+content=["\']article["\']|<body[^>]+class=["\'][^"\']*\bsingle-post\b~i', $html);
     $date = preg_match('~"datePublished"\s*:\s*"(\d{4}-\d{2}-\d{2})~', $html, $d) ? $d[1] : '';
+    if ($date === '' && $isArticle && preg_match('~article:published_time["\'][^>]*content=["\'](\d{4}-\d{2}-\d{2})~i', $html, $d)) {
+        $date = $d[1];
+    }
     return array(
         'title' => $title !== '' ? $title : $url,
         'text' => mcp_html_to_text($html),

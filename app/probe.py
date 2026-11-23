@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
 
 from app import config, site_checks
-from app.validation import UrlError, check_port, check_public_host, is_public_ip
+from app.validation import UrlError, check_port, check_public_host, is_public_ip, is_test_host
 
 log = logging.getLogger("llms.probe")
 
@@ -92,7 +92,7 @@ def safe_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, sour
     if port not in config.ALLOWED_PORTS:
         raise Unusable(f"порт {port} не разрешён")
     infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)  # gaierror — как обычно
-    if not infos or not all(is_public_ip(info[4][0]) for info in infos):
+    if not infos or not (is_test_host(host) or all(is_public_ip(info[4][0]) for info in infos)):
         raise Unusable("адрес во внутренней сети")
     error: OSError | None = None
     for family, sock_type, proto, _, sockaddr in infos:

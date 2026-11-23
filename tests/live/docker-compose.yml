@@ -1,0 +1,102 @@
+# Стенд проверки MCP (этап 15): свои тестовые сайты + наш сервис + запуск сгенерированных серверов.
+# Запуск и шаги — tests/live/README.md. Все сайты — во внутренней сети Docker с именами *.qa.test.
+name: llms-live
+
+x-php: &php
+  image: php:8.3-apache
+  restart: unless-stopped
+
+services:
+  # Наш сервис в режиме стенда: пускает адреса *.qa.test (app/config.py, TEST_HOSTS)
+  web:
+    build: ../..
+    environment:
+      LLMS_TEST_HOSTS: qa.test
+    ports: ["8010:8000"]
+    networks: [qa]
+
+  # Магазин «Север» на обычном PHP-хостинге; сюда «пользователь» кладёт mcp.php
+  shop:
+    <<: *php
+    volumes: ["./run/shop-www:/var/www/html"]
+    ports: ["8092:80"]
+    networks: {qa: {aliases: [shop.qa.test]}}
+
+  # «Другой хостинг»: mcp.php, который читает чужой сайт по сети
+  other:
+    <<: *php
+    volumes: ["./run/other-www:/var/www/html"]
+    ports: ["8093:80"]
+    networks: {qa: {aliases: [other.qa.test]}}
+
+  db:
+    image: mariadb:11.4
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: wp
+      MARIADB_USER: wp
+      MARIADB_PASSWORD: qa-stand-only
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+    volumes: ["wpdb:/var/lib/mysql"]
+    networks: [qa]
+
+  wp:
+    image: wordpress:php8.3-apache
+    restart: unless-stopped
+    depends_on: [db]
+    environment: &wpenv
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_NAME: wp
+      WORDPRESS_DB_USER: wp
+      WORDPRESS_DB_PASSWORD: qa-stand-only
+    volumes: ["wpfiles:/var/www/html"]
+    ports: ["8091:80"]
+    networks: {qa: {aliases: [wp.qa.test]}}
+
+  # wp-cli: начальные данные WordPress (wp-setup.sh) и «загрузка плагина в админке»
+  wpcli:
+    image: wordpress:cli-php8.3
+    profiles: [tools]
+    user: "33:33"
+    depends_on: [wp]
+    environment: *wpenv
+    volumes: ["wpfiles:/var/www/html", "./wp-setup.sh:/wp-setup.sh:ro", "./run:/run-files:ro"]
+    networks: [qa]
+
+  # Node.js-сервер из архива (mcp.mjs); папка run/node
+  node:
+    image: node:24-alpine
+    working_dir: /srv
+    command: ["node", "mcp.mjs"]
+    environment: {HOST: 0.0.0.0, PORT: "8787"}
+    volumes: ["./run/node:/srv:ro"]
+    ports: ["8094:8787"]
+    networks: [qa]
+    profiles: [node]
+
+  # Cloudflare-сервер из архива в движке Cloudflare (wrangler dev = workerd); папка run/worker
+  worker:
+    image: node:24
+    working_dir: /srv
+    command: ["sh", "-c", "npx --yes wrangler@4.166.0 dev worker.js --name site-mcp --ip 0.0.0.0 --port 8787 --compatibility-date 2026-11-01"]
+    environment: {CI: "1", WRANGLER_SEND_METRICS: "false"}
+    volumes: ["./run/worker:/srv", "npmcache:/root/.npm"]
+    ports: ["8095:8787"]
+    networks: [qa]
+    profiles: [worker]
+
+  # Официальные инструменты MCP (Inspector, conformance) и запуск заготовок — по команде
+  tools:
+    image: node:24
+    working_dir: /work
+    volumes: [".:/work", "npmcache:/root/.npm"]
+    networks: [qa]
+    profiles: [tools]
+
+networks:
+  qa: {}
+
+volumes:
+  wpdb: {}
+  wpfiles: {}
+  npmcache: {}

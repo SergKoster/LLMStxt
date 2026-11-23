@@ -100,6 +100,13 @@ def check_port(port: int | None) -> None:
         raise UrlError(PORT_NOT_ALLOWED)
 
 
+def is_test_host(host: str | None) -> bool:
+    """Тестовый сайт стенда (config.TEST_HOSTS, этап 15): ему можно быть во внутренней сети."""
+    suffix = config.TEST_HOSTS
+    host = (host or "").lower().rstrip(".")
+    return bool(suffix) and (host == suffix or host.endswith("." + suffix))
+
+
 def check_public_host(host: str, port: int | None) -> None:
     """Хост существует и смотрит в интернет, а не во внутреннюю сеть сервера. Иначе UrlError."""
     try:
@@ -108,6 +115,8 @@ def check_public_host(host: str, port: int | None) -> None:
         raise UrlError("Сайт не найден. Проверьте, нет ли опечатки в адресе.") from None
     if not infos:
         raise UrlError("Этот адрес недоступен для генерации.")
+    if is_test_host(host):
+        return
     addresses = [info[4][0] for info in infos]
     if not all(is_public_ip(address) for address in addresses):
         # Имя ведёт на компьютер или во внутреннюю сеть (этап 10.2: понятный текст вместо общего)

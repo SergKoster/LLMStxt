@@ -435,6 +435,32 @@ llms/
   "functions" («Не знаю») или "backend" («Другое»), от него фраза в `prompts_text`. Анализ подставляет
   ответ: `mcp.project_answer(platform)` → `Signals.project` → `prefill`.
 
+## Этап 15 — проверка MCP вживую и безопасность по стандарту (2026-11-23)
+
+- **Стенд** `tests/live/` (не входит в образ сервиса — `.dockerignore`): свой `docker-compose.yml`
+  со своими тестовыми сайтами `shop.qa.test`, `wp.qa.test` (WordPress + WooCommerce), `other.qa.test`,
+  нашим сервисом и запуском сгенерированных серверов. Шаги — `tests/live/README.md`.
+- **Пропуск тестовых адресов**: `config.TEST_HOSTS` из `LLMS_TEST_HOSTS` (принимается только имя в
+  домене `.test`); `validation.is_test_host` — такому имени можно вести во внутреннюю сеть
+  (`check_public_host`, `probe.safe_create_connection`, копия правила в `sandbox/sitecustomize.py`).
+  По умолчанию пусто — как раньше; включено только в `tests/live/docker-compose.yml`.
+- **Стандарт** — `docs/MCP_SECURITY.md` (OWASP MCP Top 10, шпаргалка OWASP, спецификация MCP).
+  Изменения шаблонов серверов (`core.js`, `core.php` и обёртки):
+  - строгие схемы: `additionalProperties: false`, `maxLength` (запрос 300, адрес 2000);
+    `checkArgs` / `mcp_check_args` — лишний параметр — ошибка инструмента; строка длиннее `maxLength` —
+    ошибка, а не молчаливая обрезка;
+  - пометка текста сайта: успешный ответ инструмента начинается строкой `siteMark` / `mcp_site_mark`;
+  - журнал `log_calls` (в `server_config`, по умолчанию `false`): `logCall` — `console.log`,
+    `mcp_log_call` — `error_log`; без IP;
+  - `Origin` с `localhost` / `127.0.0.1` / `[::1]` — можно (официальный тест DNS rebinding);
+  - Store API WooCommerce — `catalog_visibility=catalog` (с поиском — `search`): скрытые товары не в списках;
+  - статья без JSON-LD — по `og:type article` или классу `single-post` у `body` (записи WordPress в
+    режиме чтения страниц), дата — `article:published_time`;
+  - Node: IP клиента — до чтения тела, тело больше 64 КБ дочитывается до предела и получает 413
+    (раньше — сбой 500); `content-length` пересчитывается.
+  - в `core.php` новые числа — `define`, не `const`: в плагине и `mcp.php` для WordPress код внутри
+    `if`, `const` там — ошибка разбора, сайт падал (поймано стендом; тест `test_php_wordpress_builds_parse`).
+
 ## Этап 3 — анализ сайта (2026-11-12)
 
 `POST /analyze` — обычный синхронный запрос (не фоновая задача): анализ занимает 1–3 секунды.

@@ -17,23 +17,27 @@ const store = memoryStore();
 
 http.createServer(async (request, response) => {
   try {
+    const ip = clientIp(request); // до чтения тела: если тело слишком большое, соединение обрывается (этап 15)
     const chunks = [];
     let size = 0;
     for await (const chunk of request) {
       size += chunk.length;
-      if (size > MAX_BODY_BYTES + 1) break; // больше не читаем — handle() ответит «слишком большой»
       chunks.push(chunk);
+      if (size > MAX_BODY_BYTES) break; // больше не читаем — handle() ответит «слишком большой» (413)
     }
     const headers = new Headers();
     for (const [name, value] of Object.entries(request.headers)) {
       headers.set(name, Array.isArray(value) ? value.join(", ") : String(value));
     }
+    // Длину тела Request посчитает сам: у слишком большого тела мы прочитали не всё, и чужое
+    // content-length дало бы сбой (500) вместо ответа «слишком большой» (этап 15)
+    headers.delete("content-length");
     const hasBody = !["GET", "HEAD"].includes(request.method);
     const answer = await handle(new Request(`http://${HOST}:${PORT}${request.url}`, {
       method: request.method,
       headers,
       body: hasBody ? Buffer.concat(chunks) : undefined,
-    }), { ip: clientIp(request), store });
+    }), { ip, store });
     response.writeHead(answer.status, Object.fromEntries(answer.headers));
     response.end(Buffer.from(await answer.arrayBuffer()));
   } catch {
