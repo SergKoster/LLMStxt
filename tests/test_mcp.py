@@ -9,7 +9,7 @@ import zipfile
 
 import pytest
 
-from app import config, mcp, site_checks, tasks
+from app import config, mcp, probe, site_checks, tasks
 
 from test_analysis import html_page, network, site  # noqa: F401 — фикстура network
 
@@ -505,3 +505,34 @@ def test_generate_mcp_without_analysis_picks_scheme(client, monkeypatch):
     monkeypatch.setattr(probe, "pick_scheme", lambda url: url.replace("https://", "http://"))
     response = client.post("/generate-mcp", json={"url": "example.com/shop/", "mcp": answers()})
     assert js_settings_of(unzip(response)[mcp.WORKER_FILE])["site_url"] == "http://example.com/shop/"
+
+
+WP_PAGE = b'<html><head><link rel="https://api.w.org/" href="%s"></head><body>Blog</body></html>'
+
+
+@pytest.mark.parametrize("fetched, expected", [
+    # WordPress в папке: адрес установки — из кода страницы, как в анализе
+    (lambda url: probe.Response(200, "text/html", WP_PAGE % b"https://example.com/blog/wp-json/", url=url),
+     "https://example.com/blog/"),
+    # адрес установки с чужого сайта — не верим, корень домена
+    (lambda url: probe.Response(200, "text/html", WP_PAGE % b"https://other.example/blog/wp-json/", url=url),
+     "https://example.com/"),
+    # страница не открылась — корень домена, архив всё равно собирается
+    (lambda url: (_ for _ in ()).throw(probe.NoAnswer("нет ответа")), "https://example.com/"),
+    (lambda url: probe.Response(404, "text/html", b"", url=url), "https://example.com/"),
+])
+def test_generate_mcp_without_analysis_finds_wordpress_folder(client, monkeypatch, fetched, expected):
+    """Этап 14.1: без анализа и с ответом «WordPress» адрес установки берётся одним запросом."""
+    monkeypatch.setattr(probe, "fetch", fetched)
+    response = client.post("/generate-mcp", json={
+        "url": "https://example.com/blog/hello-world", "mcp": answers(platform="wordpress")})
+    files = unzip(response)
+    assert js_settings_of(files[mcp.WORKER_FILE])["site_url"] == expected
+
+
+def test_generate_mcp_without_analysis_asks_site_only_for_wordpress(client, monkeypatch):
+    def no_fetch(*args, **kwargs):
+        raise AssertionError("сайт без WordPress не открываем")
+    monkeypatch.setattr(probe, "fetch", no_fetch)
+    response = client.post("/generate-mcp", json={"url": "https://example.com/blog/post", "mcp": answers()})
+    assert js_settings_of(unzip(response)[mcp.WORKER_FILE])["site_url"] == "https://example.com/"

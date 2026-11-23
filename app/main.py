@@ -20,6 +20,7 @@ from app.cleanup import cleanup_loop
 from app.validation import UrlError, scheme_given, validate_url
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
 SITEMAP_PARTIAL_HEADER = "X-Sitemap-Partial"
@@ -221,6 +222,20 @@ def start_generation(body: GenerateRequest, background: BackgroundTasks, request
     return {"task_id": task_id, "status": tasks.PROCESSING}
 
 
+def _wordpress_base(url: str) -> str:
+    """Адрес установки WordPress без анализа: один запрос к введённому адресу, как в анализе.
+    Не открылся, не страница или адрес установки с другого сайта — "" (тогда корень домена)."""
+    try:
+        answer = probe.fetch(url)
+    except (probe.NoAnswer, probe.Unusable) as exc:
+        log.info("%s не открылся для адреса WordPress: %s", url, exc)
+        return ""
+    if answer.status != 200 or not probe.is_html(answer):
+        return ""
+    found = mcp.wordpress_root(answer.body, answer.url or url)
+    return mcp.accept_base(found, url) if found else ""
+
+
 @app.post("/generate-mcp")
 def generate_mcp(body: GenerateMcpRequest):
     """Архив MCP-сервера — сразу в ответе: сайт не обходим, собираем из шаблонов за миллисекунды.
@@ -241,6 +256,8 @@ def generate_mcp(body: GenerateMcpRequest):
         url = probe.pick_scheme(url) or url
     plan = mcp.plan(answers, _platform(body.platform))
     base = mcp.accept_base(body.site_base, url)
+    if not base and answers.platform == "wordpress":
+        base = _wordpress_base(url)  # без анализа WordPress в папке иначе читался бы от корня (этап 14.1)
     name, data = mcp.build(url, answers, plan, js_only=body.js_only is True, base=base)
     return Response(data, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
