@@ -569,7 +569,7 @@ function updateShown() {
     if (!question.show_if) continue;
     const answers = mcpAnswers();
     blockOf(question.id).hidden = !Object.entries(question.show_if).every(([other, values]) => {
-      const given = answers[other];
+      const given = typeof answers[other] === "string" ? [answers[other]] : answers[other]; // один вариант — строка
       return Array.isArray(given) && given.some((value) => values.includes(value));
     });
   }
@@ -657,7 +657,6 @@ async function requestMcp(answers, url, quiet = false) {
         url,
         mcp: answers,
         // всё ниже — из анализа; без анализа (этап 13) сервер считает по одному адресу
-        platform: analysis?.platform || null, // для заготовок «внутри проекта»
         js_only: Boolean(analysis?.mcp.js_warning),
         site_base: analysis?.site_base || null, // корень домена или папка сайта (этап 12.1)
       }),

@@ -428,6 +428,12 @@ llms/
   `main._wordpress_base` делает один запрос к введённому адресу и берёт адрес установки из
   `<link rel="https://api.w.org/">` (`mcp.wordpress_root`, как анализ), проверяя его через
   `mcp.accept_base`. Не открылся, не HTML или адрес с чужого сайта — корень домена, как раньше.
+- **Где сделан проект** (14.2, ответ владельца A с «Другое»): вопрос `project` в `mcp.QUESTIONS`,
+  `show_if` — `ai: yes` и `platform` из programmer / self / unknown (`_shown` и `updateShown`
+  понимают и ответ с одним вариантом — строкой). `Answers.project`; `mcp.plan(answers)` больше не
+  берёт платформу из анализа: заготовка — `_PROJECT_WRAPPERS[project]`, без заготовки `Plan.adapt` —
+  "functions" («Не знаю») или "backend" («Другое»), от него фраза в `prompts_text`. Анализ подставляет
+  ответ: `mcp.project_answer(platform)` → `Signals.project` → `prefill`.
 
 ## Этап 3 — анализ сайта (2026-11-12)
 

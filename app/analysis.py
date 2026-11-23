@@ -429,6 +429,7 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
     signals = mcp.site_signals([page for page in all_pages if page.status == 200] or [main], main_answer.body)
     platform = site_checks.detect_platform(main_url, main_answer.body, main_answer.headers)
     signals.code = platform.kind == site_checks.CODE
+    signals.project = mcp.project_answer(platform)  # подставим в «Где сделан проект» (этап 14.2)
     if platform.kind == site_checks.WIX:
         signals.wix_mcp = wix_mcp(main_url)  # один запрос — только сайтам на Wix
     files = offer_files(

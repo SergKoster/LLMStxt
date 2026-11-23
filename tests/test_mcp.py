@@ -149,7 +149,7 @@ def test_analysis_gives_mcp_tab_not_file(network):
     form = result["mcp"]
     assert form["about"] == config.FILE_ABOUT[config.MCP_FILE]
     assert form["reason"] == mcp.NOT_NEEDED and not form["recommended"]
-    assert [q["id"] for q in form["questions"]] == ["ai", "platform", "run", "topics", "storage", "actions", "hidden"]
+    assert [q["id"] for q in form["questions"]] == ["ai", "platform", "project", "run", "topics", "storage", "actions", "hidden"]
     assert form["ai_text"] == mcp.ai_questions_text() and form["wix"] is None and form["js_warning"] == ""
 
 
@@ -172,7 +172,7 @@ def test_ai_text_has_every_question_with_options_but_not_about_ai():
         for option in question["options"]:
             if option[0] != mcp.AUTO:
                 assert f"- {option[1]}" in text
-    assert "1. Как сделан ваш сайт? (один вариант)" in text and "6. Что ассистенту показывать нельзя? (можно несколько)" in text
+    assert "1. Как сделан ваш сайт? (один вариант)" in text and "7. Что ассистенту показывать нельзя? (можно несколько)" in text
 
 
 # --- Ответы и план ---
@@ -222,21 +222,53 @@ def test_plan(changes, method, source):
     assert (result.method, result.source, result.prompts, result.project) == (method, source, False, [])
 
 
-@pytest.mark.parametrize("name, project", [
-    ("Lovable", ["supabase"]), ("Vercel", ["vercel"]), ("Netlify", ["netlify"]), ("", []),
+@pytest.mark.parametrize("where, project, adapt, phrase", [
+    ("lovable", ["supabase"], "", None),
+    ("vercel", ["vercel"], "", None),
+    ("netlify", ["netlify"], "", None),
+    ("unknown", [], "functions", "встроить этот сервер в проект"),
+    ("other", [], "backend", "встроить этот MCP-сервер в него"),
 ])
-def test_project_templates_only_for_code_sites_with_ai(name, project):
-    """Одна заготовка и только для известной платформы (ответ владельца 4-A, этап 13)."""
-    parsed = mcp.parse_answers(answers(ai="yes"))
-    found = mcp.plan(parsed, site_checks.Platform(site_checks.CODE, name))
-    assert found.project == project and found.adapt == (not project)
-    if not project:
-        text = mcp.prompts_text("https://example.com/", parsed, found)
-        assert "встроить этот сервер в проект" in text and mcp.PROJECT_DIR not in text
-        name_, data = mcp.build("https://example.com/", parsed, found)
-        assert not any(mcp.PROJECT_DIR in item for item in zipfile.ZipFile(io.BytesIO(data)).namelist())
-    assert mcp.plan(parsed, site_checks.Platform(site_checks.WORDPRESS, "WordPress")).project == []
-    assert mcp.plan(mcp.parse_answers(answers()), site_checks.Platform(site_checks.CODE, name)).project == []
+def test_project_template_by_answer(where, project, adapt, phrase):
+    """Заготовка — по ответу «Где сделан проект» (этап 14.2), одна (ответ владельца 4-A, этап 13)."""
+    parsed = mcp.parse_answers(answers(ai="yes", project=where))
+    found = mcp.plan(parsed)
+    assert (found.project, found.adapt) == (project, adapt)
+    text = mcp.prompts_text("https://example.com/", parsed, found)
+    name_, data = mcp.build("https://example.com/", parsed, found)
+    in_archive = any(mcp.PROJECT_DIR in item for item in zipfile.ZipFile(io.BytesIO(data)).namelist())
+    assert in_archive == bool(project) and (mcp.PROJECT_DIR in text) == bool(project)
+    if phrase:
+        assert phrase in text
+
+
+@pytest.mark.parametrize("changes", [
+    {"ai": "no", "project": "lovable"},  # без нейросети вопрос скрыт — ответ не учитываем
+    {"ai": "yes", "platform": "wordpress", "run": "plugin", "project": "lovable"},
+    {"ai": "yes", "platform": "constructor", "project": "vercel"},
+])
+def test_project_question_hidden_answer_ignored(changes):
+    parsed = mcp.parse_answers(answers(**changes))
+    assert parsed.project == "" and mcp.plan(parsed).project == []
+
+
+@pytest.mark.parametrize("platform", ["programmer", "self", "unknown"])
+def test_project_question_required_when_shown(platform):
+    run = mcp.RUN_BY_PLATFORM[platform][0]
+    with pytest.raises(mcp.McpError):
+        mcp.parse_answers(answers(ai="yes", platform=platform, run=run))
+    with pytest.raises(mcp.McpError):
+        mcp.parse_answers(answers(ai="yes", platform=platform, run=run, project="bolt"))
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("Lovable", "lovable"), ("Vercel", "vercel"), ("Netlify", "netlify"), ("GitHub Pages", ""), ("", ""),
+])
+def test_project_prefill_from_analysis(name, expected):
+    assert mcp.project_answer(site_checks.Platform(site_checks.CODE, name)) == expected
+    prefill = mcp.prefill(mcp.Signals(code=True, project=expected))
+    assert prefill.get("project", "") == expected
+    assert mcp.project_answer(site_checks.Platform(site_checks.WORDPRESS, "WordPress")) == ""
 
 
 # --- Сборка ---
@@ -306,8 +338,8 @@ def test_comment_cannot_be_closed_by_site_url():
 
 
 def test_prompts_warn_about_actions_only_when_asked():
-    calm = mcp.parse_answers(answers(ai="yes"))
-    busy = mcp.parse_answers(answers(ai="yes", actions="yes"))
+    calm = mcp.parse_answers(answers(ai="yes", project="unknown"))
+    busy = mcp.parse_answers(answers(ai="yes", project="unknown", actions="yes"))
     calm_text = mcp.prompts_text("https://example.com/", calm, mcp.plan(calm))
     busy_text = mcp.prompts_text("https://example.com/", busy, mcp.plan(busy))
     assert "Промпт 3" in calm_text and "заявк" not in calm_text
@@ -315,15 +347,15 @@ def test_prompts_warn_about_actions_only_when_asked():
 
 
 def test_prompt_matches_where_data_lives():
-    on_pages = mcp.parse_answers(answers(ai="yes", storage="pages"))
-    elsewhere = mcp.parse_answers(answers(ai="yes", storage="external"))
+    on_pages = mcp.parse_answers(answers(ai="yes", project="unknown", storage="pages"))
+    elsewhere = mcp.parse_answers(answers(ai="yes", project="unknown", storage="external"))
     assert "а не со страниц" not in mcp.prompts_text("https://example.com/", on_pages, mcp.plan(on_pages))
     assert "а не со страниц" in mcp.prompts_text("https://example.com/", elsewhere, mcp.plan(elsewhere))
 
 
 def test_prompt_names_the_server_file_and_project_templates():
-    parsed = mcp.parse_answers(answers(ai="yes", run="cloudflare"))
-    plan = mcp.plan(parsed, site_checks.Platform(site_checks.CODE, "Lovable"))
+    parsed = mcp.parse_answers(answers(ai="yes", run="cloudflare", project="lovable"))
+    plan = mcp.plan(parsed)
     text = mcp.prompts_text("https://example.com/", parsed, plan)
     assert "worker.js" in text and "mcp.php" not in text
     assert mcp.PROJECT_DIR in text and "verify_jwt = false" in text
@@ -335,7 +367,7 @@ def test_prompt_names_the_server_file_and_project_templates():
     (["products"], "unknown", "Где лежат данные, я не знаю — найди сам."),
 ])
 def test_prompt_storage_phrase(topics, storage, phrase):
-    parsed = mcp.parse_answers(answers(ai="yes", topics=topics, storage=storage))
+    parsed = mcp.parse_answers(answers(ai="yes", project="unknown", topics=topics, storage=storage))
     first = mcp.prompts_text("https://example.com/", parsed, mcp.plan(parsed)).split("=== Промпт 2")[0]
     assert " ." not in first and "  " not in first and "лежат ." not in first
     if phrase:
@@ -398,7 +430,8 @@ def test_generate_mcp_plugin_is_wordpress_plugin_archive(client):
 
 
 def test_generate_mcp_project_templates_for_lovable(client):
-    response = mcp_start(client, answers(ai="yes"), platform={"kind": "code", "name": "Lovable"}, js_only=True)
+    """Заготовка — по ответу анкеты, без анализа (этап 14.2)."""
+    response = mcp_start(client, answers(ai="yes", project="lovable"), js_only=True)
     files = unzip(response)
     supabase = f"{mcp.PROJECT_DIR}/Lovable-Supabase/supabase/functions/mcp/index.ts"
     assert "Deno.serve" in files[supabase]

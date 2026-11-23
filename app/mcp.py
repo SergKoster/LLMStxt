@@ -76,6 +76,7 @@ class Signals:
     account: bool = False
     js_only: bool = False  # текст и ссылки рисуют скрипты: признаки выше мы не видим (этап 9.2)
     code: bool = False  # сайт на своём коде (Lovable, Vercel, Netlify…) — site_checks.detect_platform
+    project: str = ""  # где проект сайта на своём коде: lovable / vercel / netlify (этап 14.2)
     wix_mcp: str = ""  # адрес встроенного MCP Wix, если он ответил при анализе (этап 11.5.4)
 
 
@@ -324,6 +325,24 @@ QUESTIONS = [
         ],
     },
     {
+        # Этап 14.2 (ответ владельца A с «Другое»): заготовка «внутри проекта» — по ответу человека
+        "id": "project",
+        "text": "Где сделан проект вашего сайта?",
+        "hint": (
+            "Если проект на Lovable, Vercel или Netlify, положим в архив ещё и готовую функцию — нейросеть "
+            "встроит её прямо в проект."
+        ),
+        "type": "radio",
+        "show_if": {"ai": ["yes"], "platform": ["programmer", "self", "unknown"]},
+        "options": [
+            ["lovable", "Lovable"],
+            ["vercel", "Vercel"],
+            ["netlify", "Netlify"],
+            ["other", "Другое — свой сервер или другой сервис (FastAPI, Django, Express, Replit…)"],
+            ["unknown", "Не знаю"],
+        ],
+    },
+    {
         "id": "run",
         "text": "Где будет работать MCP-сервер?",
         "hint": (
@@ -421,6 +440,8 @@ def prefill(signals: Signals) -> dict:
         answers["run"] = RUN_BY_PLATFORM[answers["platform"]][0]  # «проще всего»
     if signals.code:
         answers["ai"] = "yes"
+    if signals.project:
+        answers["project"] = signals.project
     topics = [
         name
         for name, found in (
@@ -539,11 +560,16 @@ class Answers:
     hidden: list[str]
     hidden_paths: list[str] = field(default_factory=list)
     ai: bool = False
+    project: str = ""  # lovable / vercel / netlify / other / unknown; "" — вопрос не показывался (этап 14.2)
 
 
 def _shown(question: dict, raw: dict) -> bool:
+    """show_if: в каждом из названных вопросов отмечен один из нужных ответов (галочки — список,
+    один вариант — строка)."""
     for other, values in question.get("show_if", {}).items():
         given = raw.get(other)
+        if isinstance(given, str):
+            given = [given]
         if not isinstance(given, list) or not set(given) & set(values):
             return False
     return True
@@ -616,6 +642,7 @@ def parse_answers(raw) -> Answers:
         hidden=hidden,
         hidden_paths=hidden_paths(other),
         ai=_choice(raw, "ai") == "yes",
+        project=_choice(raw, "project") if _shown(_QUESTION["project"], raw) else "",
     )
 
 
@@ -625,16 +652,24 @@ class Plan:
     source: str  # wordpress (база WordPress) / wpapi (API WordPress, закрыт — страницы) / pages
     prompts: bool  # отдать промпты для нейросети пользователя
     project: list[str] = field(default_factory=list)  # заготовки «внутри проекта»: supabase / vercel / netlify
-    # сайт на своём коде, платформа не известна: заготовок нет, в промптах — перенести сервер в проект (этап 13)
-    adapt: bool = False
+    # заготовки нет — что сказать нейросети в промптах (этап 14.2): "functions" — «Не знаю», где проект:
+    # встроить как серверную функцию; "backend" — «Другое»: встроить в свой бэкенд; "" — ничего
+    adapt: str = ""
 
 
-_PROJECT_BY_NAME = {"Lovable": ["supabase"], "Vercel": ["vercel"], "Netlify": ["netlify"]}
+_PROJECT_WRAPPERS = {"lovable": ["supabase"], "vercel": ["vercel"], "netlify": ["netlify"]}
+_PROJECT_BY_NAME = {"Lovable": "lovable", "Vercel": "vercel", "Netlify": "netlify"}  # имя из анализа → ответ
+_ADAPT = {"unknown": "functions", "other": "backend"}
 
 
-def plan(answers: Answers, platform: site_checks.Platform | None = None) -> Plan:
-    """Что получит пользователь (таблица в docs/TASKS.md, этап 11). platform — из анализа."""
-    platform = platform or site_checks.Platform()
+def project_answer(platform: site_checks.Platform) -> str:
+    """Ответ «Где сделан проект» по платформе из анализа; "" — не подставляем."""
+    return _PROJECT_BY_NAME.get(platform.name, "") if platform.kind == site_checks.CODE else ""
+
+
+def plan(answers: Answers) -> Plan:
+    """Что получит пользователь (таблица в docs/TASKS.md, этап 11). Заготовка — только по ответу
+    анкеты «Где сделан проект» (этап 14.2), анализ лишь подставляет этот ответ."""
     wordpress = answers.platform == "wordpress"
     if answers.run in (PLUGIN, HOSTING) and wordpress:
         source = "wordpress"
@@ -643,9 +678,9 @@ def plan(answers: Answers, platform: site_checks.Platform | None = None) -> Plan
     else:
         source = "pages"
     # Заготовка — одна и только для точно известной платформы (ответ владельца 4-A, этап 13)
-    code_site = answers.ai and platform.kind == site_checks.CODE
-    project = _PROJECT_BY_NAME.get(platform.name, []) if code_site else []
-    return Plan(answers.run, source, answers.ai, project, adapt=code_site and not project)
+    project = _PROJECT_WRAPPERS.get(answers.project, []) if answers.ai else []
+    adapt = _ADAPT.get(answers.project, "") if answers.ai else ""
+    return Plan(answers.run, source, answers.ai, project, adapt=adapt)
 
 
 # --- Сборка файлов сервера ---
@@ -844,10 +879,15 @@ def prompts_text(site_url: str, answers: Answers, plan_: Plan) -> str:
             f" В папке {PROJECT_DIR} — та же программа, оформленная как функция проекта ({where}). "
             "Если мой сайт работает на одной из этих платформ, удобнее встроить сервер в проект."
         )
-    elif plan_.adapt:
+    elif plan_.adapt == "functions":
         base += (
             " Если мой проект умеет запускать серверные функции (например, Supabase, Vercel или Netlify), "
             "можно встроить этот сервер в проект как функцию с адресом /mcp."
+        )
+    elif plan_.adapt == "backend":
+        base += (
+            " У моего сайта свой сервер (бэкенд). Можно встроить этот MCP-сервер в него: сделай обработчик "
+            "по адресу /mcp на языке моего проекта, который работает так же, как этот файл."
         )
     parts = [
         "Как пользоваться: откройте проект сайта в своей нейросети (ChatGPT, Claude, Cursor, Lovable…), "

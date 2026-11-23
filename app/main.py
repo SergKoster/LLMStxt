@@ -110,7 +110,6 @@ class GenerateMcpRequest(BaseModel):
 
     url: str
     mcp: Any = None  # ответы анкеты; проверяет mcp.parse_answers
-    platform: Any = None  # из ответа /analyze — для заготовок «внутри проекта»
     js_only: Any = False  # текст сайта рисуют скрипты (из анализа) — предупреждение в инструкции
     site_base: Any = None  # адрес сайта из анализа (корень или папка, этап 12.1); проверяет mcp.accept_base
 
@@ -254,7 +253,7 @@ def generate_mcp(body: GenerateMcpRequest):
     if not scheme_given(body.url) and not body.site_base:
         # Без анализа (этап 13): схему не выбрал никто — один запрос к сайту: https или http
         url = probe.pick_scheme(url) or url
-    plan = mcp.plan(answers, _platform(body.platform))
+    plan = mcp.plan(answers)
     base = mcp.accept_base(body.site_base, url)
     if not base and answers.platform == "wordpress":
         base = _wordpress_base(url)  # без анализа WordPress в папке иначе читался бы от корня (этап 14.1)
