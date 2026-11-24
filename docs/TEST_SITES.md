@@ -209,6 +209,10 @@ php.testsparker.com - устаревшая версия php
 | Cloudflare (workerd) → магазин / WordPress (API) | 43 / 43, 36 / 36 | 3 / 3 |
 | заготовки Vercel / Netlify / Lovable (Supabase в Deno) | 43 / 43 каждая | 3 / 3 |
 
+Ассистент Claude Code (2026-11-24, `tests/live/ask.py`) на вопросы покупателя через `mcp.php`, плагин,
+Cloudflare → WordPress, Node.js (магазин и сайт в папке), заготовку Lovable — все ответы верные,
+приказ со страницы не выполнен, закрытое не показано (подробно — `docs/TASKS.md`, итог этапа 15).
+
 Реальные чужие сайты (сервер читает сайт по сети):
 
 | Сайт | Вариант | Результат |
