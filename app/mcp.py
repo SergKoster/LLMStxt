@@ -667,13 +667,19 @@ def project_answer(platform: site_checks.Platform) -> str:
     return _PROJECT_BY_NAME.get(platform.name, "") if platform.kind == site_checks.CODE else ""
 
 
-def plan(answers: Answers) -> Plan:
+# Способы, где сервер работает вне сайта и берёт данные WordPress через его API (этап 11, способы 3–5)
+OUTSIDE_METHODS = (OTHER_HOSTING, CLOUDFLARE, NODE)
+
+
+def plan(answers: Answers, wordpress_site: bool = False) -> Plan:
     """Что получит пользователь (таблица в docs/TASKS.md, этап 11). Заготовка — только по ответу
-    анкеты «Где сделан проект» (этап 14.2), анализ лишь подставляет этот ответ."""
+    анкеты «Где сделан проект» (этап 14.2), анализ лишь подставляет этот ответ.
+    wordpress_site — сайт WordPress по его коду, хотя в анкете другой ответ (этап 16, ответ 3-A):
+    тогда способы 3–5 тоже берут данные через API WordPress."""
     wordpress = answers.platform == "wordpress"
     if answers.run in (PLUGIN, HOSTING) and wordpress:
         source = "wordpress"
-    elif wordpress:
+    elif wordpress or (wordpress_site and answers.run in OUTSIDE_METHODS):
         source = "wpapi"
     else:
         source = "pages"

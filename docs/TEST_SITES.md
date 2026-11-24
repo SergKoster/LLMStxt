@@ -204,7 +204,7 @@ php.testsparker.com - устаревшая версия php
 | плагин WordPress | 36 / 36 | 3 / 3 |
 | `mcp.php` рядом с WordPress | 36 / 36 | 3 / 3 |
 | `mcp.php` на хостинге магазина / на другом хостинге | 43 / 43 и 43 / 43 | 3 / 3 |
-| `mcp.php` на другом хостинге → WordPress (страницы) | 36 / 36 | 3 / 3 |
+| `mcp.php` на другом хостинге → WordPress (страницы; с этапа 16 — API WordPress) | 36 / 36 | 3 / 3 |
 | Node.js → магазин / WordPress / сайт в папке | 43 / 43, 36 / 36, 34 / 34 | 3 / 3, DNS rebinding 2 / 2 |
 | Cloudflare (workerd) → магазин / WordPress (API) | 43 / 43, 36 / 36 | 3 / 3 |
 | заготовки Vercel / Netlify / Lovable (Supabase в Deno) | 43 / 43 каждая | 3 / 3 |

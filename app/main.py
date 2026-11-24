@@ -253,10 +253,17 @@ def generate_mcp(body: GenerateMcpRequest):
     if not scheme_given(body.url) and not body.site_base:
         # Без анализа (этап 13): схему не выбрал никто — один запрос к сайту: https или http
         url = probe.pick_scheme(url) or url
-    plan = mcp.plan(answers)
     base = mcp.accept_base(body.site_base, url)
+    wordpress_site = False
+    if answers.platform != "wordpress" and answers.run in mcp.OUTSIDE_METHODS:
+        # Этап 16 (ответ 3-A): WordPress по коду сайта, хотя в анкете «Делал программист» и т. п., —
+        # сервер вне сайта берёт данные через API WordPress
+        found = _wordpress_base(url)
+        wordpress_site = bool(found)
+        base = base or found
     if not base and answers.platform == "wordpress":
         base = _wordpress_base(url)  # без анализа WordPress в папке иначе читался бы от корня (этап 14.1)
+    plan = mcp.plan(answers, wordpress_site)
     name, data = mcp.build(url, answers, plan, js_only=body.js_only is True, base=base)
     return Response(data, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 

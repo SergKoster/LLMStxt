@@ -461,6 +461,14 @@ llms/
   - в `core.php` новые числа — `define`, не `const`: в плагине и `mcp.php` для WordPress код внутри
     `if`, `const` там — ошибка разбора, сайт падал (поймано стендом; тест `test_php_wordpress_builds_parse`).
 
+## Этап 16 — WordPress по коду сайта для способов 3–5 (2026-11-24)
+
+- `mcp.OUTSIDE_METHODS` — «другой хостинг», Cloudflare, Node.js. `mcp.plan(answers, wordpress_site)`:
+  ответ не «WordPress», но сайт WordPress по коду и способ из `OUTSIDE_METHODS` → источник `wpapi`.
+- `main.generate_mcp`: для таких ответов один запрос к сайту — `_wordpress_base` (правило анализа,
+  `<link rel="https://api.w.org/">`); найден адрес установки — `wordpress_site` и `base` (если анализ
+  не дал свой). Для «плагина» и «файла на хостинге сайта» запроса нет.
+
 ## Этап 3 — анализ сайта (2026-11-12)
 
 `POST /analyze` — обычный синхронный запрос (не фоновая задача): анализ занимает 1–3 секунды.

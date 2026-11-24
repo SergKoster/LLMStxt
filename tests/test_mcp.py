@@ -29,6 +29,15 @@ def answers(**changes):
     return {**GOOD, **changes}
 
 
+@pytest.fixture(autouse=True)
+def site_does_not_answer(monkeypatch):
+    """Этап 16: /generate-mcp при способах 3–5 открывает сайт. В тестах сети нет — по умолчанию сайт
+    сразу «не отвечает»; тест, которому нужен ответ, подставляет свой probe.fetch (или фикстуру network)."""
+    def no_answer(url, *args, **kwargs):
+        raise probe.NoAnswer("в тестах сети нет")
+    monkeypatch.setattr(probe, "fetch", no_answer)
+
+
 def page(html, url="https://example.com/"):
     return site_checks.parse_page(url, 200, html.encode())
 
@@ -563,9 +572,36 @@ def test_generate_mcp_without_analysis_finds_wordpress_folder(client, monkeypatc
     assert js_settings_of(files[mcp.WORKER_FILE])["site_url"] == expected
 
 
-def test_generate_mcp_without_analysis_asks_site_only_for_wordpress(client, monkeypatch):
+def test_generate_mcp_without_analysis_asks_site_only_when_it_matters(client, monkeypatch):
+    """Сайт открываем, только если ответ это меняет: «WordPress» (14.1) или способы 3–5 (этап 16).
+    Файл на хостинге сайта при ответе «Делаю сам» — без запроса."""
     def no_fetch(*args, **kwargs):
-        raise AssertionError("сайт без WordPress не открываем")
+        raise AssertionError("сайт открывать незачем")
     monkeypatch.setattr(probe, "fetch", no_fetch)
-    response = client.post("/generate-mcp", json={"url": "https://example.com/blog/post", "mcp": answers()})
-    assert js_settings_of(unzip(response)[mcp.WORKER_FILE])["site_url"] == "https://example.com/"
+    response = client.post("/generate-mcp", json={"url": "https://example.com/blog/post", "mcp": answers(run="hosting")})
+    assert response.status_code == 200
+    assert '"site_url": "https://example.com/"' in unzip(response)[mcp.PHP_FILE]
+
+
+@pytest.mark.parametrize("run, file", [("cloudflare", mcp.WORKER_FILE), ("node", mcp.NODE_FILE), ("other_hosting", mcp.PHP_FILE)])
+def test_generate_mcp_wordpress_by_code_uses_api(client, monkeypatch, run, file):
+    """Этап 16 (ответ владельца 3-A): сайт — WordPress по коду, в анкете «Делаю сам» — сервер вне
+    сайта всё равно берёт данные через API WordPress, адрес — адрес установки."""
+    monkeypatch.setattr(probe, "fetch", lambda url: probe.Response(
+        200, "text/html", WP_PAGE % b"https://example.com/blog/wp-json/", url=url))
+    response = client.post("/generate-mcp", json={"url": "https://example.com/blog/post", "mcp": answers(run=run)})
+    text = unzip(response)[file]
+    assert '"source": "wpapi"' in text and '"site_url": "https://example.com/blog/"' in text
+
+
+def test_generate_mcp_not_wordpress_stays_pages(client, monkeypatch):
+    monkeypatch.setattr(probe, "fetch", lambda url: probe.Response(200, "text/html", b"<html><body>Shop</body></html>", url=url))
+    response = client.post("/generate-mcp", json={"url": "https://example.com/", "mcp": answers(run="node")})
+    assert '"source": "pages"' in unzip(response)[mcp.NODE_FILE]
+
+
+def test_plan_wordpress_site_only_for_outside_methods():
+    parsed = lambda run: mcp.parse_answers(answers(run=run))  # noqa: E731
+    assert mcp.plan(parsed("cloudflare"), wordpress_site=True).source == "wpapi"
+    assert mcp.plan(parsed("hosting"), wordpress_site=True).source == "pages"  # способы 1–2 не трогали
+    assert mcp.plan(parsed("cloudflare")).source == "pages"

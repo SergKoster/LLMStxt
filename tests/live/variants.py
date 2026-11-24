@@ -30,8 +30,8 @@ VARIANTS = {
     "wp-plugin": body(WP, WP_MCP, run="plugin"),                    # В1
     "wp-hosting": body(WP, WP_MCP, run="hosting"),                  # В2а
     "wp-cloudflare": body(WP, WP_MCP, run="cloudflare"),            # В4б
-    "wp-other": body(WP, WP_MCP, run="other_hosting", platform="programmer"),  # В3: WordPress-сайту с ответом «WordPress» способ не предлагается
-    "wp-node": body(WP, WP_MCP, run="node", platform="self"),  # В5: как В3
+    "wp-other": body(WP, WP_MCP, run="other_hosting", platform="programmer"),  # В3: ответ «Делал программист», WordPress узнаётся по коду → API (этап 16)
+    "wp-node": body(WP, WP_MCP, run="node", platform="self"),  # В5: как В3 → API (этап 16)
     "tenant-node": body(TENANT, SHOP_MCP, run="node", platform="self"),  # сайт в папке
     # В7: ветка с нейросетью — заготовки внутри проекта
     "ai-vercel": body(SHOP, SHOP_MCP, run="node", platform="self", ai="yes", project="vercel", actions="yes"),

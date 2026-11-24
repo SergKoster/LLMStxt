@@ -7,10 +7,10 @@ run wp-plugin http://localhost:8091/mcp wp
 run wp-hosting http://localhost:8091/mcp.php wp
 run shop-hosting http://localhost:8092/mcp.php shop
 run shop-other http://localhost:8093/mcp.php shop
-run wp-other http://localhost:8093/wp.php wppages
+run wp-other http://localhost:8093/wp.php wpapi
 run shop-node http://localhost:8094/ shop
 run shop-cloudflare http://localhost:8095/ shop
-run wp-node http://localhost:8096/ wppages
+run wp-node http://localhost:8096/ wpapi
 run tenant-node http://localhost:8097/ tenant
 run wp-cloudflare http://localhost:8099/ wpapi
 run ai-vercel http://localhost:8101/ shop
