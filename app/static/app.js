@@ -69,6 +69,12 @@ const mcpDownload = $("mcp-download");
 const mcpStale = $("mcp-stale");
 const mcpNote = $("mcp-note");
 const mcpReady = $("mcp-ready");
+const mcpEndpoint = $("mcp-endpoint");
+const mcpAnalysisTip = $("mcp-analysis-tip");
+const mcpCheckButton = $("mcp-check-button");
+const mcpCheckLoading = $("mcp-check-loading");
+const mcpCheckError = $("mcp-check-error");
+const mcpCheckResult = $("mcp-check-result");
 
 let analysis = null; // ответ POST /analyze для текущего адреса
 let baseForm = null; // ответ GET /form: файлы и анкета до анализа (этап 13)
@@ -85,6 +91,10 @@ let generatedSelection = null; // выбор файлов, с которым з�
 let mcpGenerated = null; // ответы анкеты, с которыми собран архив MCP (строкой)
 let mcpFileUrl = null;
 let mcpBusy = false;
+let mcpEndpointEdited = false;
+let mcpAnalysisDismissed = false;
+let mcpChecked = null;
+let mcpCheckRequest = null;
 let tipCounter = 0;
 
 function setError(box, text) {
@@ -123,6 +133,10 @@ function saveState() {
     chosen,
     generatedSelection,
     mcpGenerated,
+    mcpEndpoint: mcpEndpoint.value,
+    mcpEndpointEdited,
+    mcpAnalysisDismissed,
+    mcpChecked,
   };
   try {
     sessionStorage.setItem(STATE_KEY, JSON.stringify(state));
@@ -223,6 +237,7 @@ analyzeForm.addEventListener("submit", async (event) => {
     }
     analysis = data;
     render(data);
+    refreshMcpCheck();
     selectTab(0);
     saveState();
     reveal(result, "start");
@@ -238,8 +253,10 @@ analyzeForm.addEventListener("submit", async (event) => {
 input.addEventListener("input", () => {
   if (analysis || currentTask || generatedSelection !== null || mcpGenerated !== null) {
     resetResult();
-    saveState();
   }
+  refreshMcpCheck();
+  if (mcpChecked?.site && mcpChecked.site !== input.value.trim()) clearMcpCheck();
+  saveState();
 });
 
 // --- Вкладки «Проверка сайта» и «MCP-сервер» (этап 11.1) ---
@@ -398,6 +415,104 @@ function render(data) {
   applyMcpAnswers(keptMcp);
   result.hidden = false;
 }
+
+function setMcpCheckBusy(busy) {
+  mcpCheckButton.disabled = busy;
+  mcpCheckLoading.hidden = !busy;
+}
+
+function renderMcpCheck() {
+  mcpCheckResult.replaceChildren();
+  if (!mcpChecked) return;
+  const labels = { passed: "В порядке", issue: "Нужно проверить", skipped: "Не проверено" };
+  const rows = mcpChecked.rows.map((row) => element("li", {}, [
+    element("strong", { textContent: `${labels[row.state]} — ${row.title}. ` }),
+    document.createTextNode(`${row.detail} `),
+    element("a", { href: row.link, textContent: row.source, target: "_blank", rel: "noopener noreferrer" }),
+  ]));
+  mcpCheckResult.append(
+    element("p", {}, [element("strong", { textContent: mcpChecked.address })]),
+    element("p", { textContent: mcpChecked.scope }),
+    element("ul", {}, rows),
+  );
+}
+
+function clearMcpCheck() {
+  mcpCheckRequest?.abort();
+  mcpCheckRequest = null;
+  mcpChecked = null;
+  setMcpCheckBusy(false);
+  setError(mcpCheckError, "");
+  renderMcpCheck();
+  updateStale();
+}
+
+function refreshMcpCheck() {
+  mcpAnalysisTip.hidden = mcpAnalysisDismissed || Boolean(analysis);
+  if (mcpEndpointEdited) return;
+  const address = analysis?.mcp?.wix?.address || input.value.trim();
+  if (mcpEndpoint.value !== address) {
+    mcpEndpoint.value = address;
+    clearMcpCheck();
+  }
+}
+
+$("mcp-analysis-dismiss").addEventListener("click", () => {
+  mcpAnalysisDismissed = true;
+  refreshMcpCheck();
+  mcpEndpoint.focus();
+  saveState();
+});
+
+mcpEndpoint.addEventListener("input", () => {
+  mcpEndpointEdited = true;
+  clearMcpCheck();
+  saveState();
+});
+
+$("mcp-check-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const url = mcpEndpoint.value.trim();
+  const problem = url ? checkUrl(url) : "Введите адрес MCP-сервера.";
+  clearMcpCheck();
+  if (problem) {
+    setError(mcpCheckError, problem);
+    mcpEndpoint.focus();
+    saveState();
+    return;
+  }
+  const controller = new AbortController();
+  const site = input.value.trim();
+  mcpCheckRequest = controller;
+  setMcpCheckBusy(true);
+  saveState();
+  try {
+    const response = await fetch("/check-mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url }),
+      signal: controller.signal,
+    });
+    const data = await response.json();
+    if (controller !== mcpCheckRequest) return;
+    if (!response.ok) {
+      setError(mcpCheckError, errorText(data));
+      return;
+    }
+    if (site && site !== input.value.trim()) return;
+    mcpChecked = { ...data, site };
+    renderMcpCheck();
+    updateStale();
+    saveState();
+  } catch {
+    if (controller === mcpCheckRequest) setError(mcpCheckError, NO_CONNECTION);
+  } finally {
+    if (controller === mcpCheckRequest) {
+      mcpCheckRequest = null;
+      setMcpCheckBusy(false);
+    }
+  }
+});
 
 // --- Копирование ---
 
@@ -717,7 +832,9 @@ mcpGenerateForm.addEventListener("submit", (event) => {
 
 // Что выбрано сейчас: файлы.
 function selection() {
-  return JSON.stringify({ files: checkedFiles() });
+  const files = checkedFiles();
+  const mcpCheckId = files.includes("отчёт.txt") && mcpChecked?.id;
+  return JSON.stringify(mcpCheckId ? { files, mcpCheckId } : { files });
 }
 
 // Выбор поменяли после генерации — результат остаётся, но с припиской (решение владельца 4-B).
@@ -836,6 +953,7 @@ generateForm.addEventListener("submit", async (event) => {
       body: JSON.stringify({
         url,
         files,
+        mcp_check_id: files.includes("отчёт.txt") ? mcpChecked?.id : undefined,
         platform: analysis?.platform || null, // от неё зависит инструкция в архиве (этап 9.3)
       }),
     });
@@ -863,10 +981,16 @@ function restore() {
   try {
     input.value = state.url || "";
     analysis = state.analysis || null;
+    mcpEndpoint.value = state.mcpEndpoint || "";
+    mcpEndpointEdited = Boolean(state.mcpEndpointEdited);
+    mcpAnalysisDismissed = Boolean(state.mcpAnalysisDismissed);
+    mcpChecked = state.mcpChecked || null;
     filesTouched = Boolean(state.filesTouched);
     for (const id of state.mcpTouched || []) mcpTouched.add(id);
     if (!analysis && !baseForm) return; // показывать нечего: список до анализа не загрузился
     render(analysis || baseForm);
+    refreshMcpCheck();
+    renderMcpCheck();
     selectTab(state.tab === 1 ? 1 : 0);
     for (const row of fileRows) row.box.checked = state.files.includes(row.box.value);
     applyMcpAnswers(state.mcp || {});
@@ -883,6 +1007,10 @@ function restore() {
     // сохранённое не подошло (например, от старой версии страницы) — начинаем с чистой страницы
     clearState();
     analysis = null;
+    mcpEndpointEdited = false;
+    mcpAnalysisDismissed = false;
+    clearMcpCheck();
+    refreshMcpCheck();
     resetResult();
     if (baseForm) render(baseForm);
   }

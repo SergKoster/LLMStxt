@@ -1,4 +1,5 @@
 import io
+import json
 import re
 import uuid
 import zipfile
@@ -244,6 +245,105 @@ def test_report_fails_with_analysis_error_text(client, monkeypatch):
     monkeypatch.setattr(analysis, "analyze", blocked)
     status = start(client, [config.REPORT_FILE])
     assert status.json() == {"status": "error", "error": "Сайт защищён."}
+
+
+def test_mcp_check_uses_metadata_requests_and_packs_the_saved_result(client, monkeypatch):
+    from app import analysis, mcp_check, probe
+
+    methods = []
+
+    def fetch(url, **options):
+        assert url == "https://example.com/mcp?tenant=private"
+        assert options["follow_redirects"] is False
+        message = json.loads(options["json_body"])
+        method = message["method"]
+        methods.append(method)
+        if method == "server/discover":
+            assert options["request_headers"]["Mcp-Method"] == method
+            result = {"supportedVersions": [mcp_check.MODERN], "capabilities": {"tools": {}}}
+        else:
+            assert method == "tools/list"
+            result = {"tools": [{"name": "example", "inputSchema": {"type": "object"}}], "nextCursor": "page-2"}
+        result["resultType"] = "complete"
+        body = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode()
+        return probe.Response(200, "application/json", body)
+
+    monkeypatch.setattr(probe, "fetch", fetch)
+    monkeypatch.setattr(analysis, "analyze", lambda url, guess_scheme=False: REPORT_RESULT)
+    checked = client.post("/check-mcp", json={"url": "example.com/mcp?tenant=private"})
+    assert checked.status_code == 200
+    result = checked.json()
+    assert [row["state"] for row in result["rows"]] == ["passed", "passed", "passed", "passed", "skipped"]
+    assert result["address"] == "https://example.com/mcp"
+
+    monkeypatch.setattr(tasks, "generate", fake_generate)
+    for files in ([config.REPORT_FILE], [config.REPORT_FILE, config.LLMS_FILE]):
+        started = client.post("/generate", json={"url": "example.com", "files": files, "mcp_check_id": result["id"]})
+        download = client.get("/status/" + started.json()["task_id"])
+        content = download.content
+        if len(files) > 1:
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                content = archive.read(config.REPORT_FILE)
+        report = content.decode("utf-8")
+        assert "Проверка MCP-сервера\r\nhttps://example.com/mcp" in report
+        assert "tenant=private" not in report
+    assert methods == ["server/discover", "tools/list"]
+
+
+def test_mcp_check_uses_legacy_session_and_reads_matching_sse_event(client, monkeypatch):
+    from app import mcp_check, probe
+
+    methods = []
+
+    def fetch(url, **options):
+        message = json.loads(options["json_body"])
+        method = message["method"]
+        methods.append(method)
+        headers = options["request_headers"]
+        if method == "server/discover":
+            return probe.Response(404, "", b"")
+        if method == "notifications/initialized":
+            assert "id" not in message
+            assert headers["Mcp-Session-Id"] == "test-session"
+            return probe.Response(202, "", b"")
+        if method == "initialize":
+            response_headers = {"mcp-session-id": "test-session"}
+            result = {"protocolVersion": mcp_check.LEGACY[1], "capabilities": {"tools": {}}}
+        else:
+            assert method == "tools/list"
+            assert headers["Mcp-Session-Id"] == "test-session"
+            assert headers["MCP-Protocol-Version"] == mcp_check.LEGACY[1]
+            response_headers, result = {}, {"tools": [{"name": "broken"}]}
+        body = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode()
+        match = options["stream_match"]
+        assert not match(b": keepalive\r\n\r\ndata: " + body[:20])
+        assert match(body[20:] + b"\r\n\r\n")
+        return probe.Response(200, "text/event-stream", b"", response_headers)
+
+    monkeypatch.setattr(probe, "fetch", fetch)
+    result = client.post("/check-mcp", json={"url": "https://example.com/mcp"}).json()
+    assert [row["state"] for row in result["rows"]] == ["passed", "passed", "passed", "issue"]
+    assert methods == ["server/discover", "initialize", "notifications/initialized", "tools/list"]
+
+
+def test_mcp_check_rejects_private_addresses_and_reports_authentication(client, monkeypatch):
+    from app import probe
+
+    requests = []
+
+    def fetch(url, **options):
+        requests.append(url)
+        return probe.Response(401, "", b"")
+
+    monkeypatch.setattr(probe, "fetch", fetch)
+    assert client.post("/check-mcp", json={"url": "https://intranet.test/mcp"}).status_code == 422
+    assert client.post("/check-mcp", json={"url": "https://user:pass@example.com/mcp"}).status_code == 422
+    plain = client.post("/check-mcp", json={"url": "http://example.com/mcp"}).json()
+    assert plain["rows"][0]["state"] == "issue"
+    protected = client.post("/check-mcp", json={"url": "https://example.com/mcp"}).json()
+    assert protected["rows"][1]["state"] == "skipped"
+    assert "авторизац" in protected["rows"][1]["detail"]
+    assert requests == ["https://example.com/mcp"]
 
 
 def test_base_form_lists_files_without_marks(client):

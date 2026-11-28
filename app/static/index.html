@@ -75,6 +75,20 @@
       </section>
 
       <section id="panel-mcp" class="panel" role="tabpanel" aria-labelledby="tab-mcp" hidden>
+        <div id="mcp-analysis-tip">
+          <p>Рекомендуем сначала нажать «Проанализировать». Можно продолжить и без анализа сайта.</p>
+          <button id="mcp-analysis-dismiss" type="button" aria-label="Закрыть подсказку">×</button>
+        </div>
+        <form id="mcp-check-form" novalidate>
+          <label for="mcp-endpoint">Адрес MCP-сервера</label>
+          <div class="row">
+            <input id="mcp-endpoint" type="text" inputmode="url" maxlength="2000" autocomplete="off" spellcheck="false" placeholder="https://example.com/mcp">
+            <button id="mcp-check-button" type="submit">Проверить существующий MCP</button>
+            <span id="mcp-check-loading" class="spinner" role="status" aria-label="Идёт проверка" hidden></span>
+          </div>
+          <p id="mcp-check-error" class="error" role="alert" hidden></p>
+          <div id="mcp-check-result" aria-live="polite"></div>
+        </form>
         <p id="mcp-offer" class="offer" hidden></p>
         <div id="wix-guide" class="guide" hidden></div>
         <p id="mcp-warning" class="warning" hidden></p>

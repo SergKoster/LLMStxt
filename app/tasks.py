@@ -161,7 +161,7 @@ def _finish(
 REPORT_WAIT_SECONDS = 60  # сколько ждать свободного места для анализа, если сервис занят
 
 
-def make_report(url: str, work_dir: Path, guess_scheme: bool) -> Path:
+def make_report(url: str, work_dir: Path, guess_scheme: bool, mcp_report: str = "") -> Path:
     """отчёт.txt: сайт проверяется заново (данным со страницы не верим), текст — analysis.report_text."""
     until = time.time() + REPORT_WAIT_SECONDS
     while True:
@@ -176,7 +176,10 @@ def make_report(url: str, work_dir: Path, guess_scheme: bool) -> Path:
             time.sleep(2)
     work_dir.mkdir(parents=True, exist_ok=True)
     path = work_dir / "report.txt"
-    path.write_text(analysis.report_text(result, date.today()), encoding="utf-8", newline="")
+    text = analysis.report_text(result, date.today())
+    if mcp_report:
+        text = text.rstrip() + "\r\n\r\n" + mcp_report.replace("\n", "\r\n") + "\r\n"
+    path.write_text(text, encoding="utf-8", newline="")
     return path
 
 
@@ -186,6 +189,7 @@ def run_task(
     files: list[str],
     guess_scheme: bool = False,
     platform: Platform | None = None,
+    mcp_report: str = "",
 ) -> None:
     """Фоновая функция: запускается через BackgroundTasks в отдельном потоке.
 
@@ -202,7 +206,7 @@ def run_task(
             else:
                 produced = Produced()  # только отчёт: обход сайта не нужен
             if config.REPORT_FILE in files:
-                produced[config.REPORT_FILE] = make_report(url, work_dir, guess_scheme)
+                produced[config.REPORT_FILE] = make_report(url, work_dir, guess_scheme, mcp_report)
             sitemap_partial = produced.sitemap_partial if want_sitemap else None
             root = urljoin(produced.site_url or url, "/")  # схему могла выбрать генерация
             _pack(task_id, produced, files, sitemap_partial, platform, root)

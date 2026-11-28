@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 import urllib.robotparser
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
@@ -139,6 +140,16 @@ _opener = urllib.request.build_opener(
 )
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_direct_opener = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _SafeHTTPHandler, _SafeHTTPSHandler, _NoRedirect
+)
+
+
 def _headers(message) -> dict[str, str]:
     return {name.lower(): value for name, value in message.items()} if message else {}
 
@@ -149,6 +160,10 @@ def fetch(
     timeout: float | None = None,
     max_bytes: int = MAX_BODY_BYTES,
     json_body: bytes | None = None,
+    *,
+    request_headers: dict[str, str] | None = None,
+    follow_redirects: bool = True,
+    stream_match: Callable[[bytes], bool] | None = None,
 ) -> Response:
     """GET-запрос (с json_body — POST с JSON). Любой HTTP-ответ (и 403, и 500) возвращается;
     без ответа — NoAnswer/Unusable.
@@ -160,13 +175,17 @@ def fetch(
     headers = {"User-Agent": user_agent}
     if json_body is not None:
         headers.update({"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+    headers.update(request_headers or {})
     request = urllib.request.Request(url, data=json_body, headers=headers)
     timeout = timeout or config.REQUEST_TIMEOUT_SECONDS
+    opener = _opener if follow_redirects else _direct_opener
     try:
-        with _opener.open(request, timeout=timeout) as resp:
+        with opener.open(request, timeout=timeout) as resp:
             headers = _headers(resp.headers)
-            body = _read_body(resp, max_bytes, time.monotonic() + timeout)
-            return Response(resp.status, headers.get("content-type", ""), body, headers, resp.url)
+            content_type = headers.get("content-type", "")
+            match = stream_match if content_type.split(";")[0].strip().lower() == "text/event-stream" else None
+            body = _read_body(resp, max_bytes, time.monotonic() + timeout, match)
+            return Response(resp.status, content_type, body, headers, resp.url)
     except urllib.error.HTTPError as exc:
         with exc:
             headers = _headers(exc.headers)
@@ -200,7 +219,7 @@ def certificate_dates(host: str, timeout: float | None = None) -> tuple[datetime
     return starts, expires
 
 
-def _read_body(resp, max_bytes: int, deadline: float) -> bytes:
+def _read_body(resp, max_bytes: int, deadline: float, match: Callable[[bytes], bool] | None = None) -> bytes:
     """Тело ответа кусками (read1 отдаёт то, что уже пришло) с общим сроком deadline."""
     parts: list[bytes] = []
     size = 0
@@ -212,6 +231,8 @@ def _read_body(resp, max_bytes: int, deadline: float) -> bytes:
             break
         parts.append(chunk)
         size += len(chunk)
+        if match is not None and match(chunk):
+            break
     return b"".join(parts)
 
 

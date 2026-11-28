@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import analysis, config, limits, mcp, probe, site_checks, tasks
+from app import analysis, config, limits, mcp, mcp_check, probe, site_checks, tasks
 from app.cleanup import cleanup_loop
 from app.validation import UrlError, scheme_given, validate_url
 
@@ -103,6 +103,7 @@ class GenerateRequest(BaseModel):
     files: list[str] = [config.LLMS_FILE]  # что генерировать; по умолчанию — как в задании
     # На чём сделан сайт — из ответа /analyze: {kind, name}. От неё зависит инструкция в архиве (этап 9.3)
     platform: Any = None  # любой тип: непонятное значение — «не знаем», а не ошибка запроса
+    mcp_check_id: str | None = None
 
 
 class GenerateMcpRequest(BaseModel):
@@ -189,6 +190,26 @@ def analyze_site(body: AnalyzeRequest, request: Request):
         return _error(429, analysis.BUSY)
 
 
+@app.post("/check-mcp")
+def check_mcp(body: AnalyzeRequest, request: Request):
+    try:
+        url = mcp_check.endpoint(body.url)
+    except UrlError as exc:
+        return _error(422, str(exc))
+    if not mcp_check.SLOTS.acquire(blocking=False):
+        return _error(429, BUSY)
+    try:
+        owner = _user(request)
+        try:
+            limits.take(limits.ANALYZE, owner, _site(url))
+        except limits.Limited as exc:
+            return _error(429, str(exc))
+        result = mcp_check.check(url)
+        return {**result, "id": mcp_check.save(owner, result)}
+    finally:
+        mcp_check.SLOTS.release()
+
+
 @app.post("/generate")
 def start_generation(body: GenerateRequest, background: BackgroundTasks, request: Request):
     try:
@@ -215,8 +236,13 @@ def start_generation(body: GenerateRequest, background: BackgroundTasks, request
         limits.give_back(limits.GENERATE, user, site)
         return _error(429, BUSY)
 
+    mcp_report = ""
+    if body.mcp_check_id and config.REPORT_FILE in files:
+        mcp_report = mcp_check.report(body.mcp_check_id, user) or (
+            "Проверка MCP-сервера\nРезультат недоступен. Запустите проверку MCP заново."
+        )
     background.add_task(
-        tasks.run_task, task_id, url, files, not scheme_given(body.url), _platform(body.platform)
+        tasks.run_task, task_id, url, files, not scheme_given(body.url), _platform(body.platform), mcp_report
     )
     return {"task_id": task_id, "status": tasks.PROCESSING}
 
