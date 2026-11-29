@@ -12,6 +12,7 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from xml.sax.saxutils import escape
 
 from app import config, deadline, probe, site_checks
+from app.sandbox.url_privacy import PRIVATE_URL_EXIT, PRIVATE_URL_MESSAGE, contains_private_link, private_url
 from app.validation import display_url
 
 log = logging.getLogger("llms.generator")
@@ -317,6 +318,8 @@ def generate(
     Возвращает Produced {имя файла: путь}. При неудаче бросает GenerationError;
     папку work_dir убирает тот, кто вызвал.
     """
+    if private_url(url):
+        raise GenerationError(PRIVATE_URL_MESSAGE)
     if guess_scheme:
         url = probe.pick_scheme(url)
         if url is None:
@@ -349,6 +352,8 @@ def generate(
 
     deadline.remaining(config.GENERATION_TIMEOUT_SECONDS)
     missing = [name for name, path in produced.items() if not path.exists() or path.stat().st_size == 0]
+    if result.returncode == PRIVATE_URL_EXIT:
+        raise GenerationError(PRIVATE_URL_MESSAGE)
     if result.returncode != 0 or missing:
         log.warning("llms-gen завершился с кодом %s для %s", result.returncode, display_url(url))
         if "No pages found" in result.stderr:
@@ -362,6 +367,8 @@ def generate(
 
     for path in produced.values():
         text = tidy_llms_text(fix_platform_title(fix_broken_entries(path.read_text(encoding="utf-8"))))
+        if contains_private_link(text):
+            raise GenerationError(PRIVATE_URL_MESSAGE)
         path.write_text(text, encoding="utf-8", newline="\n")
     produced.site_url = url
     produced.almost_empty = looks_almost_empty(produced[config.LLMS_FILE].read_text(encoding="utf-8"), url)

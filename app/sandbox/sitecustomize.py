@@ -15,6 +15,9 @@ socket.getaddrinfo — через него проходит каждое сое�
 import ipaddress
 import os
 import socket
+import sys
+
+from url_privacy import PRIVATE_URL_EXIT, private_url
 
 ALLOWED_PORTS = {80, 443, "http", "https", "80", "443"}
 
@@ -70,3 +73,25 @@ def _guarded_getaddrinfo(host, port, *args, **kwargs):
 
 
 socket.getaddrinfo = _guarded_getaddrinfo
+
+# urllib читает robots.txt, requests загружает страницы. Проверяем полный адрес
+# до отправки, в том числе новый запрос, подготовленный библиотекой при перенаправлении.
+def _check_urllib(event, args):
+    if event == "urllib.Request" and private_url(args[0]):
+        sys.exit(PRIVATE_URL_EXIT)
+
+
+sys.addaudithook(_check_urllib)
+
+from requests.adapters import HTTPAdapter
+
+_original_send = HTTPAdapter.send
+
+
+def _public_send(adapter, request, *args, **kwargs):
+    if private_url(request.url) or "Authorization" in request.headers:
+        sys.exit(PRIVATE_URL_EXIT)
+    return _original_send(adapter, request, *args, **kwargs)
+
+
+HTTPAdapter.send = _public_send

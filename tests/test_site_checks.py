@@ -131,7 +131,8 @@ def test_noindex_is_possible_advice(head, headers):
 @pytest.mark.parametrize("robots", ["User-agent: *\nDisallow: /\n", "User-agent: Yandex\nDisallow: /\n"])
 def test_closed_in_robots_is_important_advice(robots):
     advice = site_checks.check_closed_in_robots(robots)
-    assert advice and advice.title == "Сайт закрыт от поисковиков"
+    expected = "Яндекс: обход всего сайта запрещён" if "Yandex" in robots else "Сайт закрыт от поисковиков"
+    assert advice and advice.title == expected
     assert advice.group == site_checks.IMPORTANT
 
 
@@ -158,6 +159,9 @@ def test_each_check_has_its_group():
         "User-agent: Yandex\nDisallow: /search\nDisallow: /?\nDisallow: */amp$\n\nUser-agent: *\nDisallow: /?\n",
         # Как у gosuslugi.ru: главная разрешена отдельным правилом «Allow: /$»
         "User-agent: *\nAllow: /$\nDisallow: /\n",
+        "User-agent: *\nDisallow: /$\n",
+        "User-agent: *\nDisallow: /\nAllow: /catalog/\n",
+        "User-agent: *\nDisallow: /\nUser-agent: Googlebot\nUser-agent: Yandex\nAllow: /\n",
         # Пустой Disallow ничего не запрещает
         "User-agent: *\nDisallow:\n",
         # Запрет только для другого робота

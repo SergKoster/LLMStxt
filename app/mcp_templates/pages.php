@@ -77,10 +77,17 @@ function mcp_fetch_once($url)
 }
 
 /** Страница этого сайта: array(код, тип, тело, итоговый адрес) или null. Чужие сайты не открываем. */
-function mcp_fetch($url, $config)
+function mcp_fetch($url, $config, $readingRobots = false)
 {
     for ($hop = 0; $hop < 4; $hop++) {
         if (!mcp_same_site($url, $config)) {
+            return null;
+        }
+        $path = (string)parse_url($url, PHP_URL_PATH);
+        $decoded = rawurldecode($path);
+        $robots = $readingRobots && $path === '/robots.txt';
+        if (mcp_path_hidden($path, $config) || (!$robots && !mcp_in_folder($path, $config))
+            || preg_match('~(?:^|/)[.]{1,2}(?:/|$)~', $decoded) || strpos($decoded, '\\') !== false) {
             return null;
         }
         $answer = mcp_fetch_once($url);
@@ -232,7 +239,7 @@ function mcp_links($html, $base, $config)
 
 function mcp_cache_file($config)
 {
-    return rtrim(sys_get_temp_dir(), '/\\') . '/mcp-pages-' . md5(__FILE__ . '|' . @filemtime(__FILE__) . '|' . $config['site_url']) . '.json';
+    return rtrim(sys_get_temp_dir(), '/\\') . '/mcp-pages-' . md5('v2|' . __FILE__ . '|' . mcp_json($config)) . '.json';
 }
 
 function mcp_cache_load($config)
@@ -255,7 +262,7 @@ function mcp_discover($config)
 {
     $root = $config['site_url'];
     $sitemaps = array($root . 'sitemap.xml', $root . 'sitemap_index.xml');
-    $robots = mcp_fetch(mcp_domain_root($config) . 'robots.txt', $config);
+    $robots = mcp_fetch(mcp_domain_root($config) . 'robots.txt', $config, true);
     if ($robots && $robots[0] === 200 && preg_match_all('~^\s*Sitemap:\s*(\S+)~im', $robots[2], $m)) {
         $sitemaps = array_merge($m[1], $sitemaps);
     }

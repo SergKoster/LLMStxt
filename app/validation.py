@@ -5,6 +5,7 @@ import re
 import socket
 from urllib.parse import quote, urlparse, urlsplit
 
+from app.sandbox.url_privacy import PRIVATE_URL_MESSAGE, private_url
 from app import config
 
 _SCHEME = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
@@ -171,6 +172,8 @@ def validate_url(raw: str) -> str:
         raise UrlError("Адрес записан с ошибкой.") from None
     if parsed.username is not None or parsed.password is not None:
         raise UrlError("Укажите адрес сайта без логина и пароля.")
+    if private_url(url):
+        raise UrlError(PRIVATE_URL_MESSAGE)
     if not host or any(ch.isspace() for ch in url):
         raise UrlError("Адрес записан с ошибкой.")
 

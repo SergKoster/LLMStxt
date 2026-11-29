@@ -182,7 +182,8 @@ function pathHidden(path, config) {
 function hostOf(url) {
   try {
     const parsed = url instanceof URL ? url : new URL(url);
-    return ["http:", "https:"].includes(parsed.protocol) ? parsed.hostname.toLowerCase().replace(/^www\./, "") : null;
+    if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) return null;
+    return parsed.protocol + "//" + parsed.host.toLowerCase().replace(/^www\./, "");
   } catch {
     return null;
   }
@@ -194,7 +195,12 @@ let ownHost = null; // хост сайта из настроек — один н
 function sameSite(url, config) {
   if (ownHost === null) ownHost = hostOf(config.site_url);
   const host = hostOf(url);
-  return host !== null && host === ownHost;
+  if (host === null || ownHost === null) return false;
+  if (host === ownHost) return true;
+  // Обычный сайт на HTTP может перевести посетителя на HTTPS.
+  const site = new URL(config.site_url);
+  return site.protocol === "http:" && !site.port && !new URL(url).port &&
+    host === ownHost.replace(/^http:/, "https:");
 }
 
 /** Путь — внутри папки сайта: сайт может лежать в папке домена, а в корне — другой сайт (этап 12.1). */
@@ -280,9 +286,12 @@ async function fetchOnce(url) {
 }
 
 /** Страница этого сайта: {status, type, body, url} или {error}. Чужие сайты не открываем. */
-async function fetchSite(url, config) {
+async function fetchSite(url, config, readingRobots = false) {
   for (let hop = 0; hop < 4; hop++) {
     if (!sameSite(url, config)) return { error: "foreign" };
+    const path = new URL(url).pathname;
+    const robots = readingRobots && path === "/robots.txt";
+    if (pathHidden(path, config) || (!robots && !inFolder(path, config))) return { error: "hidden" };
     const answer = await fetchOnce(url);
     if (answer.error) return answer;
     if (answer.status >= 300 && answer.status < 400 && answer.location) {
@@ -409,14 +418,14 @@ function links(html, base, config) {
 /* ---------- Кэш страниц для поиска ---------- */
 
 function key(config, what) {
-  return `site-mcp|${config.site_url}|${what}`;
+  return `site-mcp-v2|${JSON.stringify([config.site_url, config.source, config.hide_account, config.hidden_paths])}|${what}`;
 }
 
 /** Адреса страниц: из sitemap.xml (и из robots.txt), иначе — ссылки с главной. */
 async function discover(config) {
   const root = config.site_url;
   let sitemaps = [root + "sitemap.xml", root + "sitemap_index.xml"];
-  const robots = await fetchSite(domainRoot(config) + "robots.txt", config);
+  const robots = await fetchSite(domainRoot(config) + "robots.txt", config, true);
   if (!robots.error && robots.status === 200) {
     sitemaps = [...[...robots.body.matchAll(/^\s*Sitemap:\s*(\S+)/gim)].map((m) => m[1]), ...sitemaps];
   }
@@ -673,9 +682,9 @@ async function wpApi(config, store, route, params) {
 }
 
 function wpVisible(item, config) {
-  if (!item || typeof item.link !== "string" || !sameSite(item.link, config)) return false;
+  if (!item || typeof item.link !== "string" || !pageUrl(item.link, config)) return false;
   if ((item.excerpt && item.excerpt.protected) || (item.content && item.content.protected)) return false; // с паролем
-  return !pathHidden(new URL(item.link).pathname, config);
+  return true;
 }
 
 function wpTitle(item) {
@@ -700,8 +709,7 @@ async function wpProducts(config, store, query, limit) {
   if (query) params.search = query;
   const data = await wpApi(config, store, "/wc/store/v1/products", params);
   if (!Array.isArray(data)) return null;
-  return data.filter((item) => typeof item.permalink === "string" && sameSite(item.permalink, config)
-    && !pathHidden(new URL(item.permalink).pathname, config)).map((item) => {
+  return data.filter((item) => typeof item.permalink === "string" && pageUrl(item.permalink, config)).map((item) => {
     const prices = item.prices || {};
     const minor = Number(prices.currency_minor_unit) || 0;
     const price = prices.price !== undefined && prices.price !== "" ? (Number(prices.price) / 10 ** minor).toFixed(minor) + " " + (prices.currency_code || "") : "";

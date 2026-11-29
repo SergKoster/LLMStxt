@@ -56,7 +56,7 @@ PAGES = {
     "/catalog/lamp.html": _page("Лампа Аврора", "<h1>Лампа Аврора</h1><p>Настольная лампа.</p>", ("Лампа Аврора", "1370")),
     "/contacts.html": _page("Контакты", "<p>Почта shop@example.test, телефон +7 (999) 555-12-34.</p>"),
     "/tenant/": _page("Мастерская Берилл", '<h1>Мастерская Берилл</h1><a href="/tenant/service.html">Ремонт</a> '
-                      '<a href="/">Магазин на этом домене</a>'),
+                      '<a href="/tenant/catalog">Старый каталог</a><a href="/">Магазин на этом домене</a>'),
     "/tenant/service.html": _page("Ремонт инструмента", "<p>Мастерская Берилл: ремонт инструмента.</p>"),
     "/plain/": _page("Бюро переводов", '<h1>Бюро переводов</h1><a href="/plain/about.html">О нас</a>'),
     "/plain/about.html": _page("О бюро", "<p>Переводим документы с 2010 года.</p>"),
@@ -71,6 +71,11 @@ class _Site(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         host = self.headers.get("Host", "")
         path = self.path.split("?", 1)[0]
+        if path == "/tenant/catalog":
+            self.send_response(301)
+            self.send_header("Location", "/catalog/lamp.html")
+            self.end_headers()
+            return
         if path == "/robots.txt":
             body, kind = f"User-agent: *\nSitemap: http://{host}/sitemap.xml\n", "text/plain"
         elif path == "/sitemap.xml":  # карта корневого сайта — в ней нет страниц из папок
@@ -232,6 +237,8 @@ def check_folder_site(url, site):
     assert found.startswith("Ничего не найдено"), found
     error, text = call(url, "get_page", {"url": site + "catalog/lamp.html"})
     assert error, text  # страница соседнего сайта — не наша
+    error, text = call(url, "get_page", {"url": site + "tenant/catalog"})
+    assert error, text  # прежний адрес каталога перенаправляет за пределы папки
 
 
 def check_products(url, plain_url=None):

@@ -28,7 +28,7 @@ _FILE_EXTENSIONS = (
 )
 
 # Роботы, для которых проверяем запрет в robots.txt: имена, по которым робот ищет свою группу
-_SEARCH_ROBOTS = (("*",), ("googlebot",), ("yandexbot", "yandex"))
+_SEARCH_ROBOTS = {"Google": ("googlebot",), "Яндекс": ("yandexbot", "yandex")}
 
 
 # Группы советов (решение владельца 2026-11-13, docs/TASKS.md, 4.2):
@@ -370,15 +370,22 @@ def check_closed_in_robots(robots_txt: str | None) -> Advice | None:
     if robots_txt is None:
         return None
     groups = parse_robots(robots_txt)
-    if all(robots_allows(groups, names, "/") for names in _SEARCH_ROBOTS):
+    blocked = []
+    for label, names in _SEARCH_ROBOTS.items():
+        rules = next((groups[name] for name in names if name in groups), groups.get("*", []))
+        # Только доказуемо полный запрет. При Allow отдельные разделы могут быть открыты.
+        if any(not allow and path in ("/", "/*", "/*$") for allow, path in rules) and not any(
+            allow and path for allow, path in rules
+        ):
+            blocked.append(label)
+    if not blocked:
         return None
-    return Advice(
-        "Сайт закрыт от поисковиков",
-        [
-            "Файл robots.txt запрещает поисковикам обходить сайт (строка «Disallow: /»). "
-            "Уберите её или оставьте запрет только для служебных разделов."
-        ],
-    )
+    title = "Сайт закрыт от поисковиков" if len(blocked) == 2 else f"{blocked[0]}: обход всего сайта запрещён"
+    return Advice(title, [
+        f"Полный запрет в robots.txt распространяется на следующие поисковые системы: {', '.join(blocked)}. "
+        "Если эти страницы должны появляться в поиске, измените правило соответствующего робота, "
+        "сохранив запреты для закрытых разделов."
+    ])
 
 
 def check_noindex(main: Page, headers: dict[str, str]) -> Advice | None:
@@ -999,7 +1006,7 @@ PASSED = {
     "php_version": "Версия PHP ещё получает исправления",
     "insecure_scripts": "Все скрипты подключены по защищённому https",
     "certificate": "Сертификат https действует ещё {days} дн.",
-    "robots": "Поисковикам разрешено обходить сайт",
+    "robots": "Полного запрета обхода для Google или Яндекса не обнаружили",
     "noindex": "Главная страница открыта для поиска",
     "https": "Сайт открывается по защищённому адресу https://, сертификат в порядке",
     "broken_pages": "Ссылки с главной ведут на рабочие страницы",

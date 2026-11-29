@@ -276,7 +276,18 @@ function mcp_same_site($url, $config)
     if (!$parts || empty($parts['host']) || !in_array(strtolower(isset($parts['scheme']) ? $parts['scheme'] : ''), array('http', 'https'), true)) {
         return false;
     }
-    $own = strtolower(parse_url($config['site_url'], PHP_URL_HOST));
+    $site = parse_url($config['site_url']);
+    $port = isset($parts['port']) ? $parts['port'] : null;
+    $sitePort = isset($site['port']) ? $site['port'] : null;
+    $default = $parts['scheme'] === 'https' ? 443 : 80;
+    $siteDefault = $site['scheme'] === 'https' ? 443 : 80;
+    $sameOrigin = $parts['scheme'] === $site['scheme'] && ($port ?? $default) === ($sitePort ?? $siteDefault);
+    $upgrade = $site['scheme'] === 'http' && $parts['scheme'] === 'https'
+        && ($sitePort ?? 80) === 80 && ($port ?? 443) === 443;
+    if (isset($parts['user']) || isset($parts['pass']) || (!$sameOrigin && !$upgrade) || strpos($url, '\\') !== false) {
+        return false;
+    }
+    $own = strtolower($site['host']);
     $host = strtolower($parts['host']);
     return preg_replace('~^www\.~', '', $host) === preg_replace('~^www\.~', '', $own);
 }
@@ -367,8 +378,7 @@ function mcp_origin_allowed($config)
     if ($origin === null || $origin === '') {
         return true; // ассистенты обращаются со своих серверов, без Origin
     }
-    $site = parse_url($config['site_url']);
-    $allowed = array_merge(array($site['scheme'] . '://' . $site['host']), $config['allowed_origins']);
+    $allowed = $config['allowed_origins'];
     foreach ($allowed as $item) {
         if (strcasecmp(rtrim($item, '/'), rtrim($origin, '/')) === 0) {
             return true;

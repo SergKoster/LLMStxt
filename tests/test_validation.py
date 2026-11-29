@@ -22,6 +22,17 @@ def test_url_must_start_with_http(url):
         validate_url(url)
 
 
+@pytest.mark.parametrize("query", ["token=sample", "access%5Ftoken=sample", "X-Amz-Signature=sample"])
+def test_access_links_are_rejected(query):
+    with pytest.raises(UrlError, match="публичный адрес"):
+        validate_url("https://example.com/?" + query)
+
+
+def test_public_query_is_preserved():
+    url = "https://example.com/catalog?page=2&lang=ru"
+    assert validate_url(url) == url
+
+
 def test_url_without_scheme_gets_https():
     assert validate_url(" example.com/docs ") == "https://example.com/docs"
     assert not scheme_given("example.com")

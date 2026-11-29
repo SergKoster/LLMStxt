@@ -67,6 +67,14 @@ def no_network(monkeypatch):
     monkeypatch.setattr(probe, "fetch", no_fetch)  # проверка «почти пусто» без сети — «не пусто»
 
 
+@pytest.mark.parametrize("link", ["https://example.com/?token=sample", "?access_token=sample"])
+def test_private_link_in_generated_content_stops_publication(tmp_path, monkeypatch, link):
+    content = f"# Site\n- [Preview]({link})".encode()
+    monkeypatch.setattr(subprocess, "run", fake_run(content=content))
+    with pytest.raises(GenerationError, match="публичный адрес"):
+        generate("https://example.com", tmp_path, full=True, sitemap=True)
+
+
 def test_generate_no_pages_names_the_reason(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake_run(1, "ERROR: No pages found. Check the URL and try again.", None))
     monkeypatch.setattr(probe, "diagnose", lambda url: probe.BLOCKED)

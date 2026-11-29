@@ -33,13 +33,13 @@ function mcp_wpapi($config, $route, $params)
 
 function mcp_wpapi_visible($item, $config)
 {
-    if (!is_array($item) || empty($item['link']) || !is_string($item['link']) || !mcp_same_site($item['link'], $config)) {
+    if (!is_array($item) || empty($item['link']) || !is_string($item['link']) || mcp_page_url($item['link'], $config) === null) {
         return false;
     }
     if (!empty($item['excerpt']['protected']) || !empty($item['content']['protected'])) {
         return false; // запись с паролем
     }
-    return !mcp_path_hidden((string)parse_url($item['link'], PHP_URL_PATH), $config);
+    return true;
 }
 
 function mcp_wpapi_title($item)
@@ -84,8 +84,7 @@ function mcp_wpapi_products($config, $query, $limit)
     }
     $lines = array();
     foreach ($data as $item) {
-        if (!is_array($item) || empty($item['permalink']) || !mcp_same_site($item['permalink'], $config)
-            || mcp_path_hidden((string)parse_url($item['permalink'], PHP_URL_PATH), $config)) {
+        if (!is_array($item) || empty($item['permalink']) || mcp_page_url($item['permalink'], $config) === null) {
             continue;
         }
         $prices = isset($item['prices']) && is_array($item['prices']) ? $item['prices'] : array();

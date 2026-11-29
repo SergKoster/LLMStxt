@@ -31,6 +31,14 @@ def test_sandbox_blocks_internal_addresses_and_other_ports():
     ]
 
 
+def test_crawler_rejects_access_link_before_sending_request():
+    result = subprocess.run(
+        [sys.executable, "-c", "import requests; requests.get('http://example.com/?token=sample')"],
+        env=generator.llms_gen_env(), capture_output=True, timeout=10,
+    )
+    assert result.returncode == generator.PRIVATE_URL_EXIT
+
+
 def _local_site():
     hits = []
 

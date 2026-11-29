@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
 
 from app import config, deadline, site_checks
+from app.sandbox.url_privacy import PRIVATE_URL_MESSAGE, private_url
 from app.validation import UrlError, check_port, check_public_host, display_url, is_public_ip, is_test_host, request_url
 
 log = logging.getLogger("llms.probe")
@@ -71,6 +72,8 @@ class _SafeRedirect(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = urlparse(urljoin(req.full_url, newurl))
+        if private_url(target.geturl()):
+            raise Unusable(PRIVATE_URL_MESSAGE)
         if target.scheme not in ("http", "https") or not target.hostname:
             raise Unusable(f"редирект на {target.scheme}")
         try:
@@ -172,6 +175,8 @@ def fetch(
     timeout секунд в сумме: таймаут сокета считается на каждый кусок, и сайт, который отдаёт
     ответ по байту, иначе держал бы запрос часами.
     """
+    if private_url(url):
+        raise Unusable(PRIVATE_URL_MESSAGE)
     headers = {"User-Agent": user_agent}
     if json_body is not None:
         headers.update({"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
