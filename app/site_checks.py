@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from urllib.parse import urldefrag, urljoin, urlparse
 
+from app.validation import display_url
+
 # Меньше стольких символов видимого текста при заготовке под JS-приложение — «страница пустая без JS».
 EMPTY_TEXT_CHARS = 200
 
@@ -44,10 +46,6 @@ class Advice:
     details: list[str]
     code: str = ""  # готовая строка для вставки, если есть
     group: str = IMPORTANT
-    # Что попросить у нейросети, если у совета есть особая просьба (этап 9.4); иначе — общая
-    # «найди причину и исправь». Само поле в ответ не уходит: из него собирается ai_prompt.
-    ai_task: str = ""
-    ai_prompt: str = ""  # готовый текст для нейросети пользователя; пусто — кнопки нет
 
 
 @dataclass
@@ -430,7 +428,7 @@ def check_https(https_state: str) -> Advice | None:
 
 def check_broken_pages(pages: list[Page]) -> Advice | None:
     """2б. Ссылки с главной ведут на страницы с ошибкой (404/410/5xx)."""
-    broken = [page.url for page in pages if page.status in (404, 410) or page.status >= 500]
+    broken = [display_url(page.url) for page in pages if page.status in (404, 410) or page.status >= 500]
     if not broken:
         return None
     return Advice(
@@ -454,14 +452,6 @@ def check_empty_without_js(main_body: bytes) -> Advice | None:
             "текст был в коде страницы сразу. Если делаете сайт с нейросетью — попросите её об этом, "
             "если сайт делал разработчик — его.",
         ],
-        # Важное (решение владельца 2026-11-19, этап 9): проверка надёжная, а ИИ-ассистенты такой
-        # сайт не видят вовсе
-        ai_task=(
-            "Без JavaScript на страницах моего сайта почти нет текста. Включи предварительную отрисовку "
-            "страниц (pre-rendering или SSR — что проще для моего проекта), чтобы в HTML каждой страницы "
-            "сразу были её текст, заголовок и описание, а ссылки между страницами были обычными "
-            "тегами <a href>. Внешний вид и работу сайта не меняй."
-        ),
     )
 
 
@@ -540,11 +530,6 @@ def check_not_found(status_of_missing_page: int | None) -> Advice | None:
             "с которой делаете сайт."
         ],
         group=POSSIBLE,  # так нарочно настраивают одностраничные приложения на JS
-        ai_task=(
-            "Сделай так, чтобы адреса, которых на сайте нет, отвечали кодом 404, а не главной страницей. "
-            "Если сайт — одностраничное приложение, настрой хостинг (например, файл _redirects, "
-            "vercel.json или netlify.toml) так, чтобы настоящие страницы открывались как раньше."
-        ),
     )
 
 
@@ -618,7 +603,7 @@ def check_secret_keys(findings: list[tuple[KeyKind, str]]) -> Advice | None:
     if not findings:
         return None
     details = [
-        f"В коде сайта найден секретный ключ {kind.name} (файл {where}). Его может найти любой "
+        f"В коде сайта найден секретный ключ {kind.name} (файл {display_url(where)}). Его может найти любой "
         "посетитель и пользоваться сервисом от вашего имени — например, за ваш счёт."
         for kind, where in findings
     ]
@@ -634,10 +619,6 @@ def check_secret_keys(findings: list[tuple[KeyKind, str]]) -> Advice | None:
     return Advice(
         "Секретный ключ виден в коде сайта",
         details,
-        ai_task=(
-            "Перенеси этот ключ из кода страницы на сервер (в серверную функцию), чтобы браузер его не "
-            "видел. Сам ключ я отзову и выпущу новый — скажи, куда потом вписать новый ключ."
-        ),
     )
 
 
@@ -790,7 +771,7 @@ def check_php_errors(pages: list[Page]) -> Advice | None:
     return Advice(
         "На сайте видны технические ошибки",
         [
-            f"На странице {page.url} посетители видят сообщение об ошибке PHP. Это выглядит как "
+            f"На странице {display_url(page.url)} посетители видят сообщение об ошибке PHP. Это выглядит как "
             "поломка, а по тексту ошибки можно узнать, как устроен сервер.",
             "Что сделать: отключите показ ошибок посетителям — в панели хостинга или в настройках PHP "
             "(параметр display_errors = Off) — и исправьте саму ошибку. Если сайт делал разработчик или "
@@ -862,8 +843,8 @@ def check_insecure_scripts(pages: list[Page]) -> Advice | None:
             return Advice(
                 "Часть сайта может не работать: скрипты подключены по http",
                 [
-                    f"Страница {page.url} открывается по https, но подключает скрипты по обычному http "
-                    f"(например, {script}). Браузер такие скрипты блокирует, поэтому формы, кнопки или "
+                    f"Страница {display_url(page.url)} открывается по https, но подключает скрипты по обычному http "
+                    f"(например, {display_url(script)}). Браузер такие скрипты блокирует, поэтому формы, кнопки или "
                     "счётчики могут не работать.",
                     "Что сделать: в коде сайта замените в адресах скриптов http:// на https://. Если скрипт "
                     "с чужого сайта по https не открывается, найдите ему замену.",
@@ -975,7 +956,7 @@ def check_preview(main: Page, image_url: str | None, image_state: str) -> list[A
             else "На странице нет картинки для превью (тега og:image)."
         )
     elif image_state == IMAGE_BROKEN:
-        reason = f"Картинка для превью не открывается — {image_url}."
+        reason = f"Картинка для превью не открывается — {display_url(image_url)}."
     else:
         reason = ""
     if reason:
@@ -1028,14 +1009,15 @@ PASSED = {
     "preview": "Ссылка на сайт приходит в мессенджеры с картинкой и названием",
 }
 
-SKIP_SERVICE_FILES = "Служебные файлы не проверили: сайт не ответил на проверочные запросы"
+SKIP_ROBOTS = "Правила robots.txt не проверили: не удалось получить файл."
+SKIP_SERVICE_FILES = "Служебные файлы не проверили: не удалось получить однозначный ответ сайта"
 SKIP_PHP_VERSION = "Версию PHP не проверили: сайт её не показывает (это хорошо) или работает не на PHP"
 SKIP_INSECURE_SCRIPTS = "Скрипты по http не проверили: сайт не открывается по https"
 SKIP_CERTIFICATE = "Срок сертификата не проверили: сайт не открывается по https"
 SKIP_CERTIFICATE_UNKNOWN = "Срок сертификата не проверили: не удалось получить сертификат сайта"
 SKIP_NO_LINKS = "Ссылки не проверили: на главной нет ссылок на другие страницы сайта"
 SKIP_LINKS_SILENT = "Ссылки не проверили: страницы по ссылкам с главной не ответили"
-SKIP_NOT_FOUND = "Ответ на несуществующую страницу не проверили: сайт не ответил на проверочный адрес"
+SKIP_NOT_FOUND = "Ответ на несуществующую страницу не проверили: не удалось подтвердить ответ 404"
 SKIP_PREVIEW = "Картинку превью не смогли открыть — проверьте ссылку в Telegram сами"
 
 
@@ -1079,7 +1061,6 @@ CONSTRUCTOR = "constructor"  # другой конструктор: свой ф�
 WORDPRESS = "wordpress"
 CODE = "code"  # свой код: Lovable, Bolt, Vercel, Netlify, GitHub Pages, JS-приложение
 PLATFORM_KINDS = (TILDA, WIX, CONSTRUCTOR, WORDPRESS, CODE)
-CONSTRUCTOR_KINDS = (TILDA, WIX, CONSTRUCTOR)
 
 # Конструкторы: туда нельзя загрузить свою программу или файл. Признаки — адреса их серверов в
 # коде страницы или <meta name="generator">.
@@ -1154,21 +1135,3 @@ def detect_platform(main_url: str, body: bytes, headers: dict[str, str] | None =
     if looks_empty(body):
         return Platform(CODE, "")  # JS-приложение: значит, сайт на своём коде
     return Platform()
-
-
-AI_DEFAULT_TASK = (
-    "Найди причину в моём проекте и исправь её. Перед изменениями коротко скажи, что собираешься поменять."
-)
-
-
-def ai_prompt(advice: Advice, site_url: str) -> str:
-    """Текст для нейросети пользователя: что нашли на сайте и что сделать (этап 9.4)."""
-    parts = [f"Мой сайт: {site_url}", f"Сервис проверки сайта нашёл проблему: «{advice.title}».", *advice.details]
-    if advice.code:
-        parts.append(f"Нужный код:\n{advice.code}")
-    parts.append(advice.ai_task or AI_DEFAULT_TASK)
-    parts.append(
-        "Если для исправления нужно что-то сделать не в коде, а в панели хостинга или у регистратора "
-        "домена, — объясни по шагам, что и где нажать."
-    )
-    return "\n\n".join(parts)

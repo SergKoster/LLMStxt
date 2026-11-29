@@ -103,7 +103,7 @@ def test_js_site_files_and_mcp(network):  # noqa: F811
     assert "папку public" in files["llms.txt"]["howto"]
     first = result["advice"][0]
     assert (first["group"], first["title"]) == ("important", "ИИ-ассистенты не видят текст сайта")
-    assert "pre-rendering" in first["ai_prompt"] and "https://example.com/" in first["ai_prompt"]
+    assert any("pre-rendering" in text for text in first["details"])
     assert result["almost_empty_note"] == config.ALMOST_EMPTY_NOTE
 
 
@@ -116,20 +116,12 @@ def test_constructor_advice_has_no_prompt(network):  # noqa: F811
     }))
     result = analysis.analyze("https://example.com/")
     assert result["platform"] == {"kind": TILDA, "name": "Tilda"}
-    assert result["advice"] and all(item["ai_prompt"] == "" for item in result["advice"])
+    assert result["advice"] and all("ai_prompt" not in item for item in result["advice"])
     files = files_of(result)
     assert "нельзя" in files["llms.txt"]["about"]
     # На Тильде свой файл не положить — не рекомендуем (решение владельца 2026-11-19)
     for name in ("llms.txt", "llms-full.txt"):
         assert not files[name]["recommended"] and files[name]["reason"] == analysis.ON_TILDA
-
-
-def test_ai_prompt_has_problem_code_and_task():
-    advice = site_checks.Advice("Заголовок", ["Подробно."], code="<meta x>", ai_task="Сделай так.")
-    prompt = site_checks.ai_prompt(advice, "https://a.ru/")
-    for part in ("https://a.ru/", "«Заголовок»", "Подробно.", "<meta x>", "Сделай так."):
-        assert part in prompt
-    assert site_checks.AI_DEFAULT_TASK in site_checks.ai_prompt(site_checks.Advice("З", ["П"]), "https://a.ru/")
 
 
 # --- API ---

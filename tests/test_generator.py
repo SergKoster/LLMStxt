@@ -308,3 +308,13 @@ def test_generate_marks_almost_empty_and_fixes_title(tmp_path, monkeypatch):
     for path in produced.values():
         assert path.read_text(encoding="utf-8").startswith("# Shop\n")
 
+
+
+def test_failed_crawl_does_not_log_query_or_library_output(tmp_path, monkeypatch, caplog):
+    marker = "fictional-preview-token"
+    url = f"https://example.com/page?preview={marker}"
+    monkeypatch.setattr(subprocess, "run", fake_run(1, f"Failed to open {url}", None))
+    with pytest.raises(GenerationError) as error:
+        generate(url, tmp_path / "work")
+    assert "https://example.com/page" in caplog.text
+    assert marker not in caplog.text and marker not in str(error.value)

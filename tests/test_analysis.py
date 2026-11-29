@@ -173,9 +173,7 @@ def test_problems_become_advice(network):
         ("possible", "Нет заголовка или описания для поиска"),
         ("possible", "Несуществующие страницы не отвечают ошибкой 404"),
     ]
-    # Сайт на своём коде: у каждого совета — промпт для нейросети с адресом сайта (этап 9.4)
-    assert all("http://example.com/" in item["ai_prompt"] for item in advice)
-    assert "ai_task" not in advice[0]
+    assert all(set(item) == {"group", "title", "details", "code"} for item in advice)
 
 
 def test_bad_certificate_on_https_version(network):
@@ -255,3 +253,28 @@ def test_viewport_advice_is_switched_off(network):
     )
     network["https://example.com/og.png"] = Response(200, "image/png", PNG, {}, "https://example.com/og.png")
     assert analysis.analyze("https://example.com/")["advice"] == []
+
+
+@pytest.mark.parametrize("status", [404, 503])
+def test_indeterminate_checks_and_file_offers(monkeypatch, status):
+    main = "https://example.com/"
+
+    def fetch(url, **kwargs):
+        if url == main:
+            return html_page(url)
+        return Response(status, "text/html", b"", url=url)
+
+    monkeypatch.setattr(probe, "fetch", fetch)
+    result = analysis.analyze(main)
+    checks = analysis.site_checks
+    if status == 503:
+        assert {checks.SKIP_SERVICE_FILES, checks.SKIP_ROBOTS, checks.SKIP_NOT_FOUND} <= set(result["skipped"])
+        for offer in result["files"][:3]:
+            assert not offer["recommended"]
+            assert "Не удалось проверить" in offer["reason"]
+    else:
+        for name in ("service_files", "robots", "not_found"):
+            assert checks.PASSED[name] in result["passed"]
+        assert [offer["reason"] for offer in result["files"][:3]] == [
+            analysis.NO_LLMS, analysis.NO_FULL, analysis.NO_SITEMAP_ONE_PAGE,
+        ]

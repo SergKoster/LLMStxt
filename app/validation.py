@@ -3,7 +3,7 @@
 import ipaddress
 import re
 import socket
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse, urlsplit
 
 from app import config
 
@@ -129,6 +129,23 @@ def scheme_given(raw: str) -> bool:
     return bool(_SCHEME.match((raw or "").strip()))
 
 
+def display_url(url: str) -> str:
+    """Адрес для отчётов и журналов без данных входа, параметров и фрагмента."""
+    parts = urlsplit(url)
+    return parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
+
+
+def request_url(url: str) -> str:
+    parts = urlsplit(url)
+    host = parts.netloc
+    if not host.isascii():
+        host = host.encode("idna").decode("ascii")
+    return parts._replace(
+        netloc=host, path=quote(parts.path, safe="/%:@!$&'()*+,;=-._~"),
+        query=quote(parts.query, safe="/?%:@!$&'()*+,;=-._~"), fragment="",
+    ).geturl()
+
+
 def validate_url(raw: str) -> str:
     """Возвращает очищенный URL или бросает UrlError с понятным текстом.
 
@@ -152,6 +169,8 @@ def validate_url(raw: str) -> str:
         port = parsed.port
     except ValueError:
         raise UrlError("Адрес записан с ошибкой.") from None
+    if parsed.username is not None or parsed.password is not None:
+        raise UrlError("Укажите адрес сайта без логина и пароля.")
     if not host or any(ch.isspace() for ch in url):
         raise UrlError("Адрес записан с ошибкой.")
 
@@ -160,4 +179,4 @@ def validate_url(raw: str) -> str:
     check_port(port)
     # Не даём ходить через сервис во внутреннюю сеть сервера.
     check_public_host(host, port)
-    return url
+    return request_url(url)

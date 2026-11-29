@@ -13,7 +13,7 @@ from urllib.parse import urljoin
 
 from datetime import date
 
-from app import analysis, config, instructions
+from app import analysis, config, deadline, instructions
 from app.generator import GenerationError, Produced, generate
 from app.site_checks import Platform
 
@@ -30,6 +30,8 @@ class Task:
     error: str = ""
     sitemap_partial: int | None = None  # карта сайта неполная: сколько в ней страниц
     almost_empty: bool = False  # файлы почти пустые: текст сайта рисуют скрипты (этап 9.2.5)
+    expires: float = field(default_factory=lambda: time.monotonic() + config.GENERATION_TIMEOUT_SECONDS)
+    site_root: str = ""
     owner: str = ""  # IP пользователя: одновременно у него может идти одна генерация
     created_at: float = field(default_factory=time.time)
 
@@ -106,11 +108,12 @@ def _pack(
         os.replace(produced[files[0]], config.OUTPUT_DIR / f"{task_id}{_SUFFIX_BY_FILE[files[0]]}")
         return
     archive = config.OUTPUT_DIR / f"{task_id}.zip"
-    part = archive.with_name(archive.name + ".part")  # чтобы не отдать недописанный архив
+    part = produced[files[0]].parent / "archive.part"  # чтобы не отдать недописанный архив
     with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as zf:
         for name in files:
             zf.write(produced[name], arcname=name)
         zf.writestr(config.INSTRUCTION_NAME, instruction_text(files, sitemap_partial, platform, root))
+    deadline.remaining(config.GENERATION_TIMEOUT_SECONDS)
     os.replace(part, archive)
 
 
@@ -131,6 +134,8 @@ def create_task(owner: str = "") -> str:
         log.warning("Папка с файлами заполнена до предела, новые генерации не принимаем")
         raise TooManyTasks
     with _lock:
+        for task in _tasks.values():
+            _expire(task)
         active = [task for task in _tasks.values() if task.status == PROCESSING]
         if owner and any(task.owner == owner for task in active):
             raise AlreadyRunning
@@ -141,17 +146,30 @@ def create_task(owner: str = "") -> str:
         return task_id
 
 
+def _expire(task: Task) -> None:
+    if task.status == PROCESSING and time.monotonic() >= task.expires:
+        task.status = ERROR
+        task.error = str(deadline.Expired())
+
+
 def get_task(task_id: str) -> Task | None:
     with _lock:
-        return _tasks.get(task_id)
+        task = _tasks.get(task_id)
+        if task:
+            _expire(task)
+        return task
 
 
 def _finish(
-    task_id: str, status: str, error: str = "", sitemap_partial: int | None = None, almost_empty: bool = False
+    task_id: str, status: str, error: str = "", sitemap_partial: int | None = None, almost_empty: bool = False,
+    site_root: str = "",
 ) -> None:
     with _lock:
         task = _tasks.get(task_id)
         if task:
+            _expire(task)
+        if task and task.status == PROCESSING:
+            task.site_root = site_root
             task.status = status
             task.error = error
             task.sitemap_partial = sitemap_partial
@@ -163,17 +181,18 @@ REPORT_WAIT_SECONDS = 60  # сколько ждать свободного ме�
 
 def make_report(url: str, work_dir: Path, guess_scheme: bool, mcp_report: str = "") -> Path:
     """отчёт.txt: сайт проверяется заново (данным со страницы не верим), текст — analysis.report_text."""
-    until = time.time() + REPORT_WAIT_SECONDS
+    until = time.monotonic() + REPORT_WAIT_SECONDS
     while True:
         try:
+            deadline.remaining(REPORT_WAIT_SECONDS)
             result = analysis.analyze(url, guess_scheme=guess_scheme)
             break
         except analysis.AnalysisError as exc:
             raise GenerationError(str(exc)) from None
         except analysis.Busy:
-            if time.time() > until:
+            if time.monotonic() >= until:
                 raise GenerationError(analysis.BUSY) from None
-            time.sleep(2)
+            time.sleep(deadline.remaining(2))
     work_dir.mkdir(parents=True, exist_ok=True)
     path = work_dir / "report.txt"
     text = analysis.report_text(result, date.today())
@@ -196,29 +215,42 @@ def run_task(
     platform — на чём сделан сайт (по анализу): от неё зависит инструкция в архиве.
     """
     work_dir = config.OUTPUT_DIR / f"{task_id}.work"
-    with _slots:
-        try:
-            want_sitemap = config.SITEMAP_FILE in files
-            if any(name in config.CRAWL_FILES for name in files):
-                produced = generate(
-                    url, work_dir, full=config.FULL_FILE in files, guess_scheme=guess_scheme, sitemap=want_sitemap
-                )
-            else:
-                produced = Produced()  # только отчёт: обход сайта не нужен
-            if config.REPORT_FILE in files:
-                produced[config.REPORT_FILE] = make_report(url, work_dir, guess_scheme, mcp_report)
-            sitemap_partial = produced.sitemap_partial if want_sitemap else None
-            root = urljoin(produced.site_url or url, "/")  # схему могла выбрать генерация
-            _pack(task_id, produced, files, sitemap_partial, platform, root)
-        except GenerationError as exc:
-            _finish(task_id, ERROR, str(exc))
-        except Exception:
-            log.exception("Неожиданная ошибка в задаче %s", task_id)
-            _finish(task_id, ERROR, "Внутренняя ошибка сервиса. Попробуйте ещё раз.")
+    task = get_task(task_id)
+    if not task or task.status != PROCESSING:
+        return
+    token = deadline.end.set(task.expires)
+    acquired = False
+    try:
+        if not _slots.acquire(timeout=deadline.remaining(config.GENERATION_TIMEOUT_SECONDS)):
+            raise deadline.Expired
+        acquired = True
+        want_sitemap = config.SITEMAP_FILE in files
+        if any(name in config.CRAWL_FILES for name in files):
+            produced = generate(
+                url, work_dir, full=config.FULL_FILE in files, guess_scheme=guess_scheme, sitemap=want_sitemap
+            )
         else:
-            _finish(task_id, DONE, sitemap_partial=sitemap_partial, almost_empty=produced.almost_empty)
-        finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
+            produced = Produced()  # только отчёт: обход сайта не нужен
+        if config.REPORT_FILE in files:
+            produced[config.REPORT_FILE] = make_report(
+                produced.site_url or url, work_dir, guess_scheme and not produced.site_url, mcp_report
+            )
+        sitemap_partial = produced.sitemap_partial if want_sitemap else None
+        root = urljoin(produced.site_url or url, "/")  # схему могла выбрать генерация
+        deadline.remaining(config.GENERATION_TIMEOUT_SECONDS)
+        _pack(task_id, produced, files, sitemap_partial, platform, root)
+    except (GenerationError, deadline.Expired) as exc:
+        _finish(task_id, ERROR, str(exc))
+    except Exception as exc:
+        log.error("Неожиданная ошибка в задаче %s: %s", task_id, type(exc).__name__)
+        _finish(task_id, ERROR, "Внутренняя ошибка сервиса. Попробуйте ещё раз.")
+    else:
+        _finish(task_id, DONE, sitemap_partial=sitemap_partial, almost_empty=produced.almost_empty, site_root=root)
+    finally:
+        deadline.end.reset(token)
+        if acquired:
+            _slots.release()
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def forget_old_tasks(max_age: float, now: float | None = None) -> int:

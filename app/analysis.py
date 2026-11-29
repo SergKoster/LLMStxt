@@ -10,11 +10,12 @@ import logging
 from datetime import date, datetime, timezone
 import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from urllib.parse import urljoin, urlparse
 
 from app import config, instructions, mcp, probe, site_checks
+from app.deadline import RequestPool
+from app.validation import display_url
 
 log = logging.getLogger("llms.analysis")
 
@@ -68,6 +69,10 @@ def _fetch(url: str, max_bytes: int | None = None) -> probe.Response | Exception
         return probe.fetch(url, timeout=config.ANALYSIS_REQUEST_TIMEOUT_SECONDS, max_bytes=max_bytes)
     except (probe.NoAnswer, probe.Unusable) as exc:
         return exc
+
+
+def _conclusive(answer: probe.Response | Exception, statuses=(200, 404, 410)) -> bool:
+    return isinstance(answer, probe.Response) and answer.status in statuses
 
 
 def _site_file(answer: probe.Response | Exception) -> bytes | None:
@@ -146,7 +151,7 @@ def base_form() -> dict:
     без подставленного по сайту — пометку MCP, гайд Wix и предупреждения страница не показывает."""
     platform = site_checks.Platform()
     files = [
-        FileOffer(name, False, "", instructions.about(name, platform, ""), instructions.note(name, platform, ""))
+        FileOffer(name, False, "", instructions.about(name, platform, ""), instructions.note(name, platform, "{site_root}"))
         for name in config.AVAILABLE_FILES
     ]
     return {
@@ -167,7 +172,7 @@ REPORT_GROUPS = (
 
 def report_text(result: dict, day: date) -> str:
     """отчёт.txt: все проверки из ответа анализа полными текстами (этап 13). Переносы — CRLF."""
-    lines = [f"Отчёт о проверке сайта {result['url']}", f"Дата проверки: {day.strftime('%d.%m.%Y')}", ""]
+    lines = [f"Отчёт о проверке сайта {display_url(result['url'])}", f"Дата проверки: {day.strftime('%d.%m.%Y')}", ""]
     advice = result["advice"]
     if not advice:
         lines += ["Проблем не нашли.", ""]
@@ -261,7 +266,7 @@ def secret_key_findings(pages: list[site_checks.Page]) -> list[tuple[site_checks
         for text in page.inline_scripts:
             add(site_checks.find_secret_keys(text), page.url)
     scripts = site_checks.same_site_scripts(pages, config.ANALYSIS_MAX_SCRIPTS)
-    with ThreadPoolExecutor(max_workers=config.ANALYSIS_PARALLEL_REQUESTS) as pool:
+    with RequestPool(max_workers=config.ANALYSIS_PARALLEL_REQUESTS) as pool:
         for url, kinds in zip(scripts, pool.map(_script_keys, scripts)):
             add(kinds, url)
     return findings
@@ -279,7 +284,7 @@ def _open_main(url: str, guess_scheme: bool) -> tuple[str, probe.Response]:
     if isinstance(answer, probe.BadCertificate):
         raise AnalysisError(BAD_CERTIFICATE)
     if isinstance(answer, Exception):
-        log.info("Главная %s не открылась: %s", url, answer)
+        log.info("Главная %s не открылась: %s", display_url(url), type(answer).__name__)
         raise AnalysisError(CANT_READ)
     if answer.status != 200:
         raise AnalysisError(probe.text_for_status(answer.status) or CANT_READ)
@@ -298,12 +303,6 @@ def analyze(url: str, guess_scheme: bool = False) -> dict:
         _slots.release()
 
 
-def _advice_json(item: site_checks.Advice) -> dict:
-    data = asdict(item)
-    del data["ai_task"]  # служебное: уже вошло в ai_prompt
-    return data
-
-
 def _analyze(url: str, guess_scheme: bool) -> dict:
     url, main_answer = _open_main(url, guess_scheme)
     main_url = main_answer.url or url
@@ -314,7 +313,7 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
     missing_page = urljoin(root, f"/llms-check-{uuid.uuid4().hex[:12]}")
     raw_image = site_checks.preview_image(main)
     image_url = urljoin(main_url, raw_image) if raw_image else None
-    with ThreadPoolExecutor(max_workers=config.ANALYSIS_PARALLEL_REQUESTS) as pool:
+    with RequestPool(max_workers=config.ANALYSIS_PARALLEL_REQUESTS) as pool:
         llms_txt = pool.submit(_fetch, urljoin(root, "/llms.txt"))
         llms_full = pool.submit(_fetch, urljoin(root, "/llms-full.txt"))
         robots = pool.submit(_fetch, urljoin(root, "/robots.txt"))
@@ -337,12 +336,14 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
     if isinstance(robots_answer, probe.Response) and robots_answer.status == 200 and not probe.is_html(robots_answer):
         robots_txt = robots_answer.body.decode("utf-8", errors="ignore")
 
-    has_sitemap = any(_is_sitemap(future.result()) for future in sitemaps)
+    sitemap_answers = [future.result() for future in sitemaps]
+    has_sitemap = any(map(_is_sitemap, sitemap_answers))
     if not has_sitemap and robots_txt:
         # Карта может лежать по другому адресу — его пишут в robots.txt строкой «Sitemap:»
         listed = site_checks.robots_sitemaps(robots_txt)[:MAX_ROBOTS_SITEMAPS]
-        with ThreadPoolExecutor(max_workers=config.ANALYSIS_PARALLEL_REQUESTS) as pool:
-            has_sitemap = any(_is_sitemap(answer) for answer in pool.map(_fetch, listed))
+        with RequestPool(max_workers=config.ANALYSIS_PARALLEL_REQUESTS) as pool:
+            sitemap_answers.extend(pool.map(_fetch, listed))
+            has_sitemap = any(map(_is_sitemap, sitemap_answers))
 
     missing_answer = missing.result()
     missing_status = missing_answer.status if isinstance(missing_answer, probe.Response) else None
@@ -374,7 +375,7 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
     image_result = image.result() if image else site_checks.IMAGE_UNKNOWN
     is_https = main_url.startswith("https://")
     days_left = site_checks.certificate_days_left(cert_dates, now)
-    service_answered = any(not isinstance(future.result(), Exception) for _, future in service_files)
+    service_answered = all(_conclusive(future.result(), (200, 401, 403, 404, 410)) for _, future in service_files)
     Check = site_checks.CheckResult
 
     def one(advice: site_checks.Advice | None) -> list[site_checks.Advice]:
@@ -404,7 +405,8 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
             else site_checks.SKIP_CERTIFICATE if not is_https else site_checks.SKIP_CERTIFICATE_UNKNOWN,
             site_checks.PASSED["certificate"].format(days=days_left),
         ),
-        Check("robots", one(site_checks.check_closed_in_robots(robots_txt))),
+        Check("robots", one(site_checks.check_closed_in_robots(robots_txt)),
+              "" if _conclusive(robots_answer) else site_checks.SKIP_ROBOTS),
         Check("noindex", one(site_checks.check_noindex(main, main_answer.headers))),
         Check("https", one(site_checks.check_https(https.result()))),
         Check(
@@ -417,7 +419,7 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
         Check("titles", one(site_checks.check_titles(all_pages))),
         Check(
             "not_found", one(site_checks.check_not_found(missing_status)),
-            "" if missing_status is not None else site_checks.SKIP_NOT_FOUND,
+            "" if missing_status in (200, 404) else site_checks.SKIP_NOT_FOUND,
         ),
         Check(
             "preview", site_checks.check_preview(main, image_url, image_result),
@@ -436,11 +438,17 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
         _site_file(llms_txt.result()), _site_file(llms_full.result()), has_sitemap, many_pages=bool(links),
         signals=signals, platform=platform, root=root,
     )
-    found = [item for item in advice if item]
-    for item in found:
-        # Промпт для нейросети — кроме конструкторов: там правят настройки, а не код (этап 9.4)
-        if platform.kind not in site_checks.CONSTRUCTOR_KINDS:
-            item.ai_prompt = site_checks.ai_prompt(item, main_url)
+    unknown = {
+        config.LLMS_FILE: not _conclusive(llms_txt.result()),
+        config.FULL_FILE: not _conclusive(llms_full.result()),
+        config.SITEMAP_FILE: not has_sitemap and (
+            not _conclusive(robots_answer) or not all(map(_conclusive, sitemap_answers))
+        ),
+    }
+    for offer in files:
+        if unknown.get(offer.name):
+            offer.recommended = False
+            offer.reason = f"Не удалось проверить, есть ли на сайте {offer.name}."
     return {
         "status": "done",
         "url": url,
@@ -449,7 +457,7 @@ def _analyze(url: str, guess_scheme: bool) -> dict:
         "site_base": mcp.site_base(main_url, platform.kind, main_answer.body),
         "files": [asdict(offer) for offer in files],
         # сначала важное, потом возможное; внутри группы — порядок проверок
-        "advice": [_advice_json(item) for item in sorted(found, key=lambda a: a.group != site_checks.IMPORTANT)],
+        "advice": [asdict(item) for item in sorted(advice, key=lambda a: a.group != site_checks.IMPORTANT)],
         "passed": passed,  # что в порядке — блок «Что в порядке» (этап 11.2)
         "skipped": skipped,  # что проверить не удалось, с причиной — там же, серым
         "instruction": config.INSTRUCTION_NAME,  # имя инструкции в архиве — для подписи на странице

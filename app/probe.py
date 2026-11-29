@@ -16,8 +16,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
 
-from app import config, site_checks
-from app.validation import UrlError, check_port, check_public_host, is_public_ip, is_test_host
+from app import config, deadline, site_checks
+from app.validation import UrlError, check_port, check_public_host, display_url, is_public_ip, is_test_host, request_url
 
 log = logging.getLogger("llms.probe")
 
@@ -78,7 +78,7 @@ class _SafeRedirect(urllib.request.HTTPRedirectHandler):
             check_public_host(target.hostname, target.port)
         except UrlError:
             raise Unusable("редирект во внутреннюю сеть, на другой порт или несуществующий хост") from None
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return super().redirect_request(req, fp, code, msg, headers, request_url(newurl))
 
 
 def safe_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, *args, **kwargs):
@@ -100,7 +100,7 @@ def safe_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, sour
         sock = socket.socket(family, sock_type, proto)
         try:
             if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
-                sock.settimeout(timeout)
+                sock.settimeout(deadline.remaining(timeout))
             if source_address:
                 sock.bind(source_address)
             sock.connect(sockaddr)
@@ -176,15 +176,16 @@ def fetch(
     if json_body is not None:
         headers.update({"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
     headers.update(request_headers or {})
-    request = urllib.request.Request(url, data=json_body, headers=headers)
-    timeout = timeout or config.REQUEST_TIMEOUT_SECONDS
+    request = urllib.request.Request(request_url(url), data=json_body, headers=headers)
+    timeout = deadline.remaining(timeout or config.REQUEST_TIMEOUT_SECONDS)
+    read_until = time.monotonic() + timeout
     opener = _opener if follow_redirects else _direct_opener
     try:
         with opener.open(request, timeout=timeout) as resp:
             headers = _headers(resp.headers)
             content_type = headers.get("content-type", "")
             match = stream_match if content_type.split(";")[0].strip().lower() == "text/event-stream" else None
-            body = _read_body(resp, max_bytes, time.monotonic() + timeout, match)
+            body = _read_body(resp, max_bytes, read_until, match)
             return Response(resp.status, content_type, body, headers, resp.url)
     except urllib.error.HTTPError as exc:
         with exc:
@@ -249,7 +250,7 @@ def pick_scheme(url: str) -> str | None:
             fetch(candidate)
             return candidate
         except (NoAnswer, Unusable) as exc:
-            log.info("%s не открылся: %s", candidate, exc)
+            log.info("%s не открылся: %s", display_url(candidate), type(exc).__name__)
     return None
 
 
@@ -296,7 +297,7 @@ def diagnose(url: str) -> str | None:
     except NoAnswer:
         return NO_ANSWER
     except Unusable as exc:
-        log.info("Проверка %s не дала ответа: %s", url, exc)
+        log.info("Проверка %s не дала ответа: %s", display_url(url), type(exc).__name__)
         return None
 
     if resp.status != 200:

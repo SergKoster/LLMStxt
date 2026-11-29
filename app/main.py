@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import logging
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,7 +18,7 @@ from pydantic import BaseModel
 
 from app import analysis, config, limits, mcp, mcp_check, probe, site_checks, tasks
 from app.cleanup import cleanup_loop
-from app.validation import UrlError, scheme_given, validate_url
+from app.validation import UrlError, display_url, scheme_given, validate_url
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger(__name__)
@@ -253,12 +254,15 @@ def _wordpress_base(url: str) -> str:
     try:
         answer = probe.fetch(url)
     except (probe.NoAnswer, probe.Unusable) as exc:
-        log.info("%s не открылся для адреса WordPress: %s", url, exc)
+        log.info("%s не открылся для адреса WordPress: %s", display_url(url), type(exc).__name__)
         return ""
     if answer.status != 200 or not probe.is_html(answer):
         return ""
     found = mcp.wordpress_root(answer.body, answer.url or url)
     return mcp.accept_base(found, url) if found else ""
+
+
+_mcp_network_slots = threading.BoundedSemaphore(config.MAX_CONCURRENT_ANALYSES)
 
 
 @app.post("/generate-mcp")
@@ -276,19 +280,22 @@ def generate_mcp(body: GenerateMcpRequest):
         answers = mcp.parse_answers(body.mcp)
     except mcp.McpError as exc:
         return _error(422, str(exc))
-    if not scheme_given(body.url) and not body.site_base:
-        # Без анализа (этап 13): схему не выбрал никто — один запрос к сайту: https или http
-        url = probe.pick_scheme(url) or url
+    choose_scheme = not scheme_given(body.url) and not body.site_base
     base = mcp.accept_base(body.site_base, url)
+    detect_wordpress = answers.platform != "wordpress" and answers.run in mcp.OUTSIDE_METHODS
     wordpress_site = False
-    if answers.platform != "wordpress" and answers.run in mcp.OUTSIDE_METHODS:
-        # Этап 16 (ответ 3-A): WordPress по коду сайта, хотя в анкете «Делал программист» и т. п., —
-        # сервер вне сайта берёт данные через API WordPress
-        found = _wordpress_base(url)
-        wordpress_site = bool(found)
-        base = base or found
-    if not base and answers.platform == "wordpress":
-        base = _wordpress_base(url)  # без анализа WordPress в папке иначе читался бы от корня (этап 14.1)
+    if choose_scheme or detect_wordpress or (not base and answers.platform == "wordpress"):
+        if not _mcp_network_slots.acquire(blocking=False):
+            return _error(429, BUSY)
+        try:
+            if choose_scheme:
+                url = probe.pick_scheme(url) or url
+            if detect_wordpress or (not base and answers.platform == "wordpress"):
+                found = _wordpress_base(url)
+                wordpress_site = bool(found)
+                base = base or found
+        finally:
+            _mcp_network_slots.release()
     plan = mcp.plan(answers, wordpress_site)
     name, data = mcp.build(url, answers, plan, js_only=body.js_only is True, base=base)
     return Response(data, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{name}"'})
@@ -319,6 +326,8 @@ def get_status(task_id: str):
         path, download_name = result
         media_type = _MEDIA_TYPES.get(path.suffix, "text/plain; charset=utf-8")
         headers = {}
+        if task and task.site_root:
+            headers["X-Site-Root"] = task.site_root
         if task and task.sitemap_partial:
             # Карта сайта неполная — страница покажет пометку (сколько страниц вошло)
             headers[SITEMAP_PARTIAL_HEADER] = str(task.sitemap_partial)

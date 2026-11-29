@@ -141,3 +141,15 @@ def test_test_hosts_only_in_reserved_domain(monkeypatch, value, expected):
     finally:
         monkeypatch.delenv("LLMS_TEST_HOSTS")
         importlib.reload(config)
+
+
+@pytest.mark.parametrize("auth", ["user:pass@", "user@", "@"])
+def test_embedded_credentials_are_rejected(auth):
+    with pytest.raises(UrlError, match="без логина и пароля"):
+        validate_url(f"https://{auth}example.com/")
+
+
+def test_unicode_and_existing_escapes():
+    url = validate_url("https://example.com/я/%2F?q=ю%26x#fragment")
+    assert url == "https://example.com/%D1%8F/%2F?q=%D1%8E%26x"
+    assert validate_url(url) == url

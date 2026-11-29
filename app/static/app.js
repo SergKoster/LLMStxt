@@ -91,6 +91,7 @@ let generatedSelection = null; // выбор файлов, с которым з�
 let mcpGenerated = null; // ответы анкеты, с которыми собран архив MCP (строкой)
 let mcpFileUrl = null;
 let mcpBusy = false;
+let mcpRequest = 0;
 let mcpEndpointEdited = false;
 let mcpAnalysisDismissed = false;
 let mcpChecked = null;
@@ -199,6 +200,7 @@ function setAnalyzing(busy) {
 // Новый адрес или новый анализ: прежние генерации и отчёт — от старого сайта. Отмеченное человеком
 // (галочки, ответы анкеты) остаётся (этап 13).
 function resetResult() {
+  mcpRequest++;
   const hadAnalysis = analysis !== null;
   analysis = null;
   currentTask = null;
@@ -251,11 +253,12 @@ analyzeForm.addEventListener("submit", async (event) => {
 
 // Адрес поменяли — анализ и готовые файлы относятся к старому сайту.
 input.addEventListener("input", () => {
-  if (analysis || currentTask || generatedSelection !== null || mcpGenerated !== null) {
+  mcpEndpointEdited = false;
+  clearMcpCheck();
+  if (mcpBusy || analysis || currentTask || generatedSelection !== null || mcpGenerated !== null) {
     resetResult();
   }
   refreshMcpCheck();
-  if (mcpChecked?.site && mcpChecked.site !== input.value.trim()) clearMcpCheck();
   saveState();
 });
 
@@ -763,6 +766,7 @@ function setMcpState(state, text) {
 }
 
 async function requestMcp(answers, url, quiet = false) {
+  const request = ++mcpRequest;
   setMcpState("loading");
   try {
     const response = await fetch("/generate-mcp", {
@@ -783,13 +787,16 @@ async function requestMcp(answers, url, quiet = false) {
       } catch {
         // не JSON
       }
+      if (request !== mcpRequest) return;
       mcpGenerated = null;
       setMcpState(quiet ? "idle" : "error", errorText(data));
       return;
     }
     const name = (/filename="([^"]+)"/.exec(response.headers.get("content-disposition") || "") || [])[1] || "mcp-server.zip";
+    const blob = await response.blob();
+    if (request !== mcpRequest) return;
     if (mcpFileUrl) URL.revokeObjectURL(mcpFileUrl);
-    mcpFileUrl = URL.createObjectURL(await response.blob());
+    mcpFileUrl = URL.createObjectURL(blob);
     mcpDownload.href = mcpFileUrl;
     mcpDownload.download = name;
     mcpNote.textContent = name.startsWith("site-mcp") ? page.mcp.plugin_note : page.mcp.archive_note;
@@ -799,6 +806,7 @@ async function requestMcp(answers, url, quiet = false) {
     saveState();
     if (!quiet) reveal(mcpDone, "center");
   } catch {
+    if (request !== mcpRequest) return;
     mcpGenerated = null;
     setMcpState(quiet ? "idle" : "error", NO_CONNECTION);
   }
@@ -874,7 +882,7 @@ function setGenerating(state, text) {
 
 // partialPages — сколько страниц в неполной карте сайта (заголовок X-Sitemap-Partial), иначе null;
 // almostEmpty — файлы почти пустые, текст сайта рисуют скрипты (заголовок X-Almost-Empty)
-function offerFile(blob, partialPages, almostEmpty) {
+function offerFile(blob, partialPages, almostEmpty, root) {
   const isArchive = chosen.length > 1;
   if (fileUrl) URL.revokeObjectURL(fileUrl);
   fileUrl = URL.createObjectURL(blob);
@@ -883,7 +891,7 @@ function offerFile(blob, partialPages, almostEmpty) {
   doneText.textContent = isArchive ? "Ваш архив готов" : "Ваш файл готов";
   // Один файл — короткая инструкция прямо здесь (решение владельца 2026-11-19, этап 9.3.5)
   const single = isArchive ? null : page.files.find((file) => file.name === chosen[0]);
-  instructionNote.textContent = isArchive ? `Инструкция — в файле ${page.instruction} внутри архива.` : single?.howto || "";
+  instructionNote.textContent = isArchive ? `Инструкция — в файле ${page.instruction} внутри архива.` : single?.howto.replaceAll("{site_root}", root || "") || "";
   instructionNote.hidden = !instructionNote.textContent;
   emptyNote.hidden = !almostEmpty;
   emptyNote.textContent = almostEmpty ? page.almost_empty_note : "";
@@ -916,7 +924,7 @@ async function poll(taskId) {
   if (!type.includes("application/json")) {
     if (response.ok) {
       const headers = response.headers;
-      offerFile(await response.blob(), headers.get("x-sitemap-partial"), headers.get("x-almost-empty") === "1");
+      offerFile(await response.blob(), headers.get("x-sitemap-partial"), headers.get("x-almost-empty") === "1", headers.get("x-site-root"));
     } else {
       failGeneration(errorText(null));
     }

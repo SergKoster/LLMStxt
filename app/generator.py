@@ -11,7 +11,8 @@ from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from xml.sax.saxutils import escape
 
-from app import config, probe, site_checks
+from app import config, deadline, probe, site_checks
+from app.validation import display_url
 
 log = logging.getLogger("llms.generator")
 
@@ -158,6 +159,8 @@ def looks_almost_empty(llms_txt: str, url: str) -> bool:
         return False
     try:
         main = probe.fetch(url)
+    except deadline.Expired:
+        raise
     except Exception:  # сайт не ответил — не гадаем
         return False
     return main.status == 200 and site_checks.looks_empty(main.body)
@@ -186,6 +189,8 @@ def read_crawl_delay(url: str) -> float:
         parser.parse(resp.body.decode("utf-8", errors="ignore").splitlines())
         delay = parser.crawl_delay(ROBOTS_USER_AGENT)
         return float(delay) if delay else 0.0
+    except deadline.Expired:
+        raise
     except Exception:  # robots.txt нет, он сломан или сайт не ответил — считаем, что паузы нет
         return 0.0
 
@@ -330,7 +335,7 @@ def generate(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=config.GENERATION_TIMEOUT_SECONDS,
+            timeout=deadline.remaining(config.GENERATION_TIMEOUT_SECONDS),
             env=llms_gen_env(),
         )
     except subprocess.TimeoutExpired:
@@ -339,12 +344,13 @@ def generate(
             "сайт слишком большой или отвечает слишком медленно."
         ) from None
     except OSError as exc:
-        log.error("Не удалось запустить llms-gen: %s", exc)
+        log.error("Не удалось запустить llms-gen: %s", type(exc).__name__)
         raise GenerationError("Генератор недоступен. Попробуйте позже.") from None
 
+    deadline.remaining(config.GENERATION_TIMEOUT_SECONDS)
     missing = [name for name, path in produced.items() if not path.exists() or path.stat().st_size == 0]
     if result.returncode != 0 or missing:
-        log.warning("llms-gen завершился с кодом %s для %s: %s", result.returncode, url, result.stderr[-500:])
+        log.warning("llms-gen завершился с кодом %s для %s", result.returncode, display_url(url))
         if "No pages found" in result.stderr:
             # Только сейчас, после неудачи, спрашиваем сайт сами, чтобы назвать причину.
             raise GenerationError(
